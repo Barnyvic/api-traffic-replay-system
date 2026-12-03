@@ -53,6 +53,9 @@ func buildBody(policy *sanitization.Policy, headers http.Header, body []byte, tr
 	if len(body) == 0 {
 		return nil, "", false
 	}
+	if enc := strings.ToLower(strings.TrimSpace(headers.Get("Content-Encoding"))); enc != "" && enc != "identity" {
+		return nil, OmittedUnsupportedType, false
+	}
 	if !isJSON(headers.Get("Content-Type")) {
 		return nil, OmittedUnsupportedType, false
 	}

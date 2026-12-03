@@ -191,3 +191,17 @@ func TestNewID(t *testing.T) {
 		seen[id] = true
 	}
 }
+
+func TestBuildOmitsEncodedBodies(t *testing.T) {
+	for _, enc := range []string{"gzip", "br", "deflate", "GZIP"} {
+		ex := Exchange{Method: "GET", URL: "/x", ResponseHeaders: http.Header{"Content-Type": {"application/json"}, "Content-Encoding": {enc}}, ResponseBody: []byte{0x1f, 0x8b, 0x08}}
+		c := Build(ex, sanitization.Default(), "id", fixedNow)
+		if c.ResponseBodyOmitted != OmittedUnsupportedType || c.ResponseBody != nil {
+			t.Errorf("%s: omitted=%q body=%v", enc, c.ResponseBodyOmitted, c.ResponseBody)
+		}
+	}
+	ex := Exchange{Method: "GET", URL: "/x", ResponseHeaders: http.Header{"Content-Type": {"application/json"}, "Content-Encoding": {"identity"}}, ResponseBody: []byte(`{"a":1}`)}
+	if c := Build(ex, sanitization.Default(), "id", fixedNow); string(c.ResponseBody) != `{"a":1}` {
+		t.Errorf("identity encoding should be stored, got %q", c.ResponseBodyOmitted)
+	}
+}

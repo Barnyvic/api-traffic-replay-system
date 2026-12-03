@@ -268,3 +268,21 @@ func TestConcurrentSubmittersAreSafe(t *testing.T) {
 		t.Fatalf("accepted work must all be stored: %+v stored=%d", s, store.count())
 	}
 }
+
+func TestPreassignedCaptureIDIsKept(t *testing.T) {
+	store := &fakeStore{}
+	p := newPipeline(t, store, 4, 1)
+	ex := exchange("/x")
+	ex.CaptureID = "11111111-2222-4333-8444-555555555555"
+	p.Submit(ex)
+	p.Submit(exchange("/y"))
+	closeAndWait(t, p)
+
+	ids := map[string]bool{}
+	for _, c := range store.saved {
+		ids[c.ID] = true
+	}
+	if !ids["11111111-2222-4333-8444-555555555555"] || len(ids) != 2 {
+		t.Fatalf("ids = %v", ids)
+	}
+}

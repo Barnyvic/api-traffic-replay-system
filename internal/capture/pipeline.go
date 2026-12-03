@@ -145,7 +145,11 @@ func (p *Pipeline) process(ex Exchange) {
 		}
 	}()
 
-	c := Build(ex, p.opts.Policy, p.opts.NewID(), p.opts.Now())
+	id := ex.CaptureID
+	if id == "" {
+		id = p.opts.NewID()
+	}
+	c := Build(ex, p.opts.Policy, id, p.opts.Now())
 
 	ctx, cancel := context.WithTimeout(context.Background(), p.opts.SaveTimeout)
 	defer cancel()

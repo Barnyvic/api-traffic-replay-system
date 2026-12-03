@@ -29,6 +29,7 @@ type Exchange struct {
 	Method      string
 	URL         string
 	RequestID   string
+	CaptureID   string
 
 	RequestHeaders       http.Header
 	RequestBody          []byte
