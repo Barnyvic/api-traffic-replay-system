@@ -70,6 +70,7 @@ type paymentRequest struct {
 	AccountID string  `json:"accountId"`
 	Amount    float64 `json:"amount"`
 	Currency  string  `json:"currency"`
+	Pin       string  `json:"pin"`
 }
 
 func (a *api) createPayment(w http.ResponseWriter, r *http.Request) {

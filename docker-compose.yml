@@ -11,8 +11,6 @@ services:
       - "127.0.0.1:55432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      # Only the "up" migration: initdb.d would run the "down" file too.
-      - ./migrations/0001_init.up.sql:/docker-entrypoint-initdb.d/0001_init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U replayflow -d replayflow"]
       interval: 5s
@@ -27,12 +25,25 @@ services:
     build: { context: ., args: { CMD: examples/replay-target } }
     ports: ["127.0.0.1:9001:9001"]
 
+  # Send traffic here instead of to source-api; it forwards to source-api and records a sanitised copy.
   collector:
     build: { context: ., args: { CMD: cmd/collector } }
+    environment:
+      DATABASE_URL: postgres://replayflow:${POSTGRES_PASSWORD:-replayflow}@postgres:5432/replayflow?sslmode=disable
+      UPSTREAM_URL: http://source-api:9000
+      SERVICE_NAME: source-api
+      ENVIRONMENT_NAME: local
+      EXPOSE_CAPTURE_ID: "true"
     ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      source-api: { condition: service_started }
 
   api:
     build: { context: ., args: { CMD: cmd/api } }
+    environment:
+      DATABASE_URL: postgres://replayflow:${POSTGRES_PASSWORD:-replayflow}@postgres:5432/replayflow?sslmode=disable
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token-change-me}
     ports: ["127.0.0.1:8081:8081"]
     depends_on:
       postgres: { condition: service_healthy }
