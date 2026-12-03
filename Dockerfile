@@ -1,5 +1,5 @@
 # Choose the program with --build-arg CMD=cmd/collector (or cmd/api, examples/source-api, ...)
-FROM golang:1.23 AS build
+FROM golang:1.25 AS build
 WORKDIR /src
 COPY go.mod ./
 RUN go mod download

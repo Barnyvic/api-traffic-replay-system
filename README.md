@@ -43,7 +43,7 @@ affecting the collector (PRD section 6).
 
 ## Run it
 
-You need Go 1.23+ **or** Docker.
+You need Go 1.25+ **or** Docker.
 
 ```bash
 # with Go installed

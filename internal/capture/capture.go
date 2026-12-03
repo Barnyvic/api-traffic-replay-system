@@ -5,8 +5,15 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"regexp"
 	"time"
+)
+
+var (
+	ErrNotFound      = errors.New("capture not found")
+	ErrInvalidCursor = errors.New("invalid cursor")
 )
 
 const (
@@ -100,3 +107,7 @@ func NewID() string {
 	h := hex.EncodeToString(b[:])
 	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }
+
+var idPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func IsValidID(id string) bool { return idPattern.MatchString(id) }
