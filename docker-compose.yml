@@ -1,0 +1,47 @@
+# Everything is published on 127.0.0.1 only. Postgres uses host port 55432 so it does not collide
+# with a Postgres you already run on 5432.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: replayflow
+      POSTGRES_USER: replayflow
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-replayflow}
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Only the "up" migration: initdb.d would run the "down" file too.
+      - ./migrations/0001_init.up.sql:/docker-entrypoint-initdb.d/0001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U replayflow -d replayflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  source-api:
+    build: { context: ., args: { CMD: examples/source-api } }
+    ports: ["127.0.0.1:9000:9000"]
+
+  replay-target:
+    build: { context: ., args: { CMD: examples/replay-target } }
+    ports: ["127.0.0.1:9001:9001"]
+
+  collector:
+    build: { context: ., args: { CMD: cmd/collector } }
+    ports: ["127.0.0.1:8080:8080"]
+
+  api:
+    build: { context: ., args: { CMD: cmd/api } }
+    ports: ["127.0.0.1:8081:8081"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  replay-worker:
+    build: { context: ., args: { CMD: cmd/replay-worker } }
+    ports: ["127.0.0.1:8082:8082"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+volumes:
+  pgdata:
