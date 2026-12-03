@@ -65,11 +65,18 @@ func TestPayments(t *testing.T) {
 	}
 }
 
+func TestPaymentAcceptsAnOptionalPin(t *testing.T) {
+	rec, _ := do(t, New(Source), "POST", "/payments", `{"accountId":"a","amount":1,"currency":"NGN","pin":"1234"}`)
+	if rec.Code != 201 {
+		t.Fatalf("a payment with a pin = %d, want 201", rec.Code)
+	}
+}
+
 func TestPaymentValidation(t *testing.T) {
 	h := New(Source)
 	cases := map[string]string{
 		"malformed":       `{"accountId":`,
-		"unknown field":   `{"accountId":"a","amount":1,"currency":"NGN","pin":"1234"}`,
+		"unknown field":   `{"accountId":"a","amount":1,"currency":"NGN","nickname":"x"}`,
 		"missing account": `{"amount":1,"currency":"NGN"}`,
 		"zero amount":     `{"accountId":"a","amount":0,"currency":"NGN"}`,
 		"negative amount": `{"accountId":"a","amount":-5,"currency":"NGN"}`,
