@@ -21,7 +21,7 @@ test-integration:
 	docker compose up -d postgres
 	until docker compose exec -T postgres pg_isready -U replayflow >/dev/null 2>&1; do sleep 1; done
 	docker compose exec -T postgres psql -U replayflow -d replayflow -c "CREATE DATABASE replayflow_test" >/dev/null 2>&1 || true
-	REPLAYFLOW_TEST_DATABASE_URL="$(TEST_DB)" $(GO) test -race -count=1 ./internal/storage ./tests/integration
+	REPLAYFLOW_TEST_DATABASE_URL="$(TEST_DB)" $(GO) test -race -count=1 -p 1 ./internal/storage ./tests/integration
 
 run-collector:
 	$(GO) run ./cmd/collector

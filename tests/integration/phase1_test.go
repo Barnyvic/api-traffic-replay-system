@@ -21,6 +21,8 @@ import (
 	"github.com/Barnyvic/api-traffic-replay-system/internal/admin"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/capture"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/collector"
+	"github.com/Barnyvic/api-traffic-replay-system/internal/environment"
+	"github.com/Barnyvic/api-traffic-replay-system/internal/replay"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/sanitization"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/storage"
 )
@@ -71,7 +73,7 @@ func newStack(t *testing.T, o opts) *stack {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(context.Background(), `TRUNCATE captures CASCADE`); err != nil {
+	if _, err := pool.Exec(context.Background(), `TRUNCATE captures, environments, replay_jobs CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -100,7 +102,18 @@ func newStack(t *testing.T, o opts) *stack {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adm, err := admin.New(admin.Config{Captures: repo, Token: adminToken, Logger: quiet})
+	envRepo := storage.NewEnvironmentRepo(pool)
+	replays, err := replay.NewService(replay.ServiceConfig{
+		Repo: storage.NewReplayRepo(pool), Envs: envRepo, Captures: repo, Policy: sanitization.Default(),
+		Engine: replay.NewEngine(sanitization.Default(), 0), Logger: quiet, Workers: 2, QueueSize: 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adm, err := admin.New(admin.Config{
+		Captures: repo, Environments: environment.NewService(envRepo, false, capture.NewID), Replays: replays,
+		Token: adminToken, Logger: quiet,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,6 +131,7 @@ func newStack(t *testing.T, o opts) *stack {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = pipeline.Close(ctx)
+		_ = replays.Close(ctx)
 		if !o.closePool {
 			pool.Close()
 		}

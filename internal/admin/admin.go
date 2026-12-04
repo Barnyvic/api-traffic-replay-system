@@ -21,15 +21,19 @@ const (
 )
 
 type Config struct {
-	Captures capture.Reader
-	Token    string
-	Logger   *slog.Logger
+	Captures     capture.Reader
+	Environments EnvironmentService
+	Replays      ReplayService
+	Token        string
+	Logger       *slog.Logger
 }
 
 type API struct {
-	captures capture.Reader
-	tokenSum [32]byte
-	logger   *slog.Logger
+	captures     capture.Reader
+	environments EnvironmentService
+	replays      ReplayService
+	tokenSum     [32]byte
+	logger       *slog.Logger
 }
 
 func New(cfg Config) (http.Handler, error) {
@@ -43,7 +47,7 @@ func New(cfg Config) (http.Handler, error) {
 		cfg.Logger = slog.Default()
 	}
 
-	a := &API{captures: cfg.Captures, tokenSum: sha256.Sum256([]byte(cfg.Token)), logger: cfg.Logger}
+	a := &API{captures: cfg.Captures, environments: cfg.Environments, replays: cfg.Replays, tokenSum: sha256.Sum256([]byte(cfg.Token)), logger: cfg.Logger}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /admin/v1/captures", a.listCaptures)
@@ -51,6 +55,21 @@ func New(cfg Config) (http.Handler, error) {
 	mux.HandleFunc("GET /admin/v1/captures/{id}/request", a.getRequest)
 	mux.HandleFunc("GET /admin/v1/captures/{id}/response", a.getResponse)
 	mux.HandleFunc("DELETE /admin/v1/captures/{id}", a.deleteCapture)
+
+	if a.environments != nil {
+		mux.HandleFunc("POST /admin/v1/environments", a.createEnvironment)
+		mux.HandleFunc("GET /admin/v1/environments", a.listEnvironments)
+		mux.HandleFunc("GET /admin/v1/environments/{id}", a.getEnvironment)
+		mux.HandleFunc("PATCH /admin/v1/environments/{id}", a.updateEnvironment)
+		mux.HandleFunc("DELETE /admin/v1/environments/{id}", a.deleteEnvironment)
+	}
+	if a.replays != nil {
+		mux.HandleFunc("POST /admin/v1/replays", a.createReplay)
+		mux.HandleFunc("GET /admin/v1/replays", a.listReplays)
+		mux.HandleFunc("GET /admin/v1/replays/{id}", a.getReplay)
+		mux.HandleFunc("POST /admin/v1/replays/{id}/cancel", a.cancelReplay)
+		mux.HandleFunc("GET /admin/v1/replays/{id}/results", a.replayResults)
+	}
 
 	return a.protect(mux), nil
 }
@@ -249,4 +268,8 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message}})
+}
+
+func writeErrorDetails(w http.ResponseWriter, status int, code, message string, details []string) {
+	writeJSON(w, status, map[string]any{"error": map[string]any{"code": code, "message": message, "details": details}})
 }
