@@ -15,8 +15,8 @@ func Build(ex Exchange, policy *sanitization.Policy, id string, now time.Time) C
 	reqHeaders, reqHeadersRedacted := policy.RedactHeaders(ex.RequestHeaders)
 	respHeaders, respHeadersRedacted := policy.RedactHeaders(ex.ResponseHeaders)
 
-	reqBody, reqOmitted, reqRedacted := buildBody(policy, ex.RequestHeaders, ex.RequestBody, ex.RequestBodyTruncated, false)
-	respBody, respOmitted, respRedacted := buildBody(policy, ex.ResponseHeaders, ex.ResponseBody, ex.ResponseBodyTruncated, ex.ResponseBodyIncomplete)
+	reqBody, reqOmitted, reqRedacted := SanitizeBody(policy, ex.RequestHeaders, ex.RequestBody, ex.RequestBodyTruncated, false)
+	respBody, respOmitted, respRedacted := SanitizeBody(policy, ex.ResponseHeaders, ex.ResponseBody, ex.ResponseBodyTruncated, ex.ResponseBodyIncomplete)
 
 	return Capture{
 		ID:          id,
@@ -43,7 +43,8 @@ func Build(ex Exchange, policy *sanitization.Policy, id string, now time.Time) C
 	}
 }
 
-func buildBody(policy *sanitization.Policy, headers http.Header, body []byte, truncated, incomplete bool) (json.RawMessage, string, bool) {
+// SanitizeBody turns a raw HTTP body into something safe to store: redacted JSON, or nothing plus the reason it was left out.
+func SanitizeBody(policy *sanitization.Policy, headers http.Header, body []byte, truncated, incomplete bool) (json.RawMessage, string, bool) {
 	if truncated {
 		return nil, OmittedTooLarge, false
 	}

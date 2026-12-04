@@ -10,6 +10,10 @@ import (
 	"strings"
 )
 
+func (p *Policy) IsSensitiveHeader(name string) bool { return p.isSensitiveHeader(name) }
+
+func (p *Policy) IsSensitiveQueryParam(name string) bool { return p.isSensitiveQueryParam(name) }
+
 var ErrNotJSON = errors.New("body is not valid JSON")
 
 func (p *Policy) RedactHeaders(h http.Header) (map[string][]string, bool) {
