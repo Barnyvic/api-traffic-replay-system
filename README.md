@@ -7,14 +7,14 @@ The full spec is in [`docs/ReplayFlow_PRD.docx`](docs/ReplayFlow_PRD.docx). Read
 
 ## Status
 
-Phase 1 (capture) is built. Progress against the PRD's MVP build order (section 14.1):
+Phases 1 (capture) and 2 (replay) are built. Progress against the PRD's MVP build order (section 14.1):
 
 - [x] 1. Two simple test services: a source API and a replay target (`examples/`)
 - [x] 2. Go collector that forwards a request and captures the response
 - [x] 3. Persist a sanitised request/response record in PostgreSQL
 - [x] 4. Endpoint to retrieve a capture by ID
-- [ ] 5. Replay endpoint that sends the stored request to localhost
-- [ ] 6. Persist the replay result
+- [x] 5. Replay endpoint that sends the stored request to localhost
+- [x] 6. Persist the replay result
 - [ ] 7. Status-code and JSON response comparison
 - [ ] 8. Integration tests: failures, timeouts, large payloads, redaction (capture side done)
 
@@ -41,6 +41,43 @@ Limits you should know about: redaction works on field names, URL query paramete
 sitting inside a free-text string value, or in a URL path segment, is not detected. Account details are not
 redacted by default; add them with JSON path rules in a custom policy.
 
+## How replay works
+
+```
+you -> admin API -> bounded job queue -> replay worker -> SSRF-guarded HTTP client -> target environment
+                                              |
+                                              +-- sanitised result -> PostgreSQL
+```
+
+1. **Register an environment** (a replay target). It is disabled by default, only GET/HEAD/OPTIONS are allowed
+   by default, and a production environment cannot be enabled unless the operator sets `ALLOW_PRODUCTION_REPLAY`.
+2. **Create a replay** for a capture and an environment. The job is queued (`202`) and runs in the API process
+   with a bounded number of workers.
+3. **Read the result**: status, response, duration, and the final target URL (sanitised).
+
+What protects you:
+
+- **Destination guard.** Every connection, including each redirect hop, is checked *at dial time* against the
+  address it actually resolves to, and the connection goes to that checked address, so DNS cannot change between
+  the check and the connection. Loopback, private (RFC 1918, ULA, CGNAT) and link-local addresses are refused
+  unless the environment sets `allowInternal` (a "controlled local setup"). Cloud metadata addresses
+  (169.254.169.254, 100.100.100.200, fd00:ec2::/32), multicast, reserved and documentation ranges are
+  **never** reachable, even with `allowInternal`. A name that resolves to a mix of allowed and blocked addresses is
+  refused. Proxy environment variables are ignored.
+- **Method policy.** A method must be in the environment's `allowedMethods`, and POST/PUT/PATCH/DELETE also need
+  `confirmMutating: true` on the replay, because replaying them can create duplicate transactions or change data.
+- **Credentials never travel.** Only `Content-Type`, `Accept` and `Accept-Language` are copied from the capture;
+  Authorization, Cookie, Host and forwarding headers are dropped. The target receives the environment's own
+  credential (`credentialRef: "env:NAME"` reads the `Authorization` value from that environment variable of the API
+  process). Credential-bearing header overrides are rejected, and a raw secret pasted as `credentialRef` is
+  rejected too.
+- **Redacted values must be replaced.** A capture holds `[REDACTED]` where secrets were. If any survive into the
+  replay request (a PIN in the body, a token in the query) the replay is **skipped** and says which fields; supply
+  `bodyOverrides` / `queryOverrides` (safe test values), or set `allowRedactedPlaceholders` to send them as-is.
+- **Stored options are sanitised**, so a test PIN you supply as an override is not kept in the database.
+- Replay requests carry `X-Replayflow-Replay`, `X-Replayflow-Replay-Id` and `X-Replayflow-Capture-Id` so the target
+  can tell replay traffic apart.
+
 ## Layout
 
 ```
@@ -52,11 +89,13 @@ internal/
   sanitization/    header, URL and JSON redaction with a versioned policy
   capture/         capture record, sanitising builder, bounded fail-open pipeline
   collector/       streaming reverse proxy that feeds the pipeline
-  storage/         PostgreSQL pool, migration runner, capture repository
-  admin/           authenticated /admin/v1 handlers for captures
+  storage/         PostgreSQL pool, migration runner, capture/environment/replay repositories
+  environment/     replay targets: validation, destination guard, credential references
+  replay/          request builder, HTTP engine, bounded job runner with cancellation
+  admin/           authenticated /admin/v1 handlers: captures, environments, replays
   config/          environment parsing
   server/          shared /healthz + graceful-shutdown HTTP runner
-  replay comparator scheduler worker queue environment metrics   later phases
+  comparator scheduler worker queue metrics   later phases
 examples/
   source-api/      demo "production" API          :9000
   replay-target/   demo replay target (slightly different on purpose)   :9001
@@ -82,6 +121,15 @@ curl -si -X POST http://127.0.0.1:8080/payments?access_token=abc \
 export TOKEN=dev-admin-token-change-me      # ADMIN_TOKEN from docker-compose.yml / .env
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8081/admin/v1/captures | jq
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8081/admin/v1/captures/cap_<uuid>/request | jq
+
+# replay it against the demo replay target
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  http://127.0.0.1:8081/admin/v1/environments \
+  -d '{"name":"local-target","baseUrl":"http://replay-target:9001","enabled":true,"allowInternal":true,"allowedMethods":["GET","POST"]}' | jq
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  http://127.0.0.1:8081/admin/v1/replays \
+  -d '{"captureId":"cap_<uuid>","environmentId":"env_<uuid>","options":{"confirmMutating":true,"bodyOverrides":{"pin":"0000"},"queryOverrides":{"access_token":"test"}}}' | jq
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8081/admin/v1/replays/rpl_<uuid>/results | jq
 
 docker compose down -v
 ```
@@ -110,6 +158,25 @@ without one). Capture ids look like `cap_<uuid>`; a bare uuid is accepted too.
 | GET | `/admin/v1/captures/{id}/response` | sanitised response |
 | DELETE | `/admin/v1/captures/{id}` | |
 
+| Method | Path | |
+|---|---|---|
+| POST | `/admin/v1/environments` | `name`, `baseUrl`, `credentialRef`, `enabled`, `allowInternal`, `production`, `allowedMethods` |
+| GET | `/admin/v1/environments`, `/admin/v1/environments/{id}` | ids look like `env_<uuid>` |
+| PATCH | `/admin/v1/environments/{id}` | partial update; every change is re-validated |
+| DELETE | `/admin/v1/environments/{id}` | `409` if it has replay history: disable it instead |
+| POST | `/admin/v1/replays` | `captureId`, `environmentId`, `options` (below); returns `202` |
+| GET | `/admin/v1/replays`, `/admin/v1/replays/{id}` | list filters: `status`, `environmentId`, `limit`, `cursor` |
+| POST | `/admin/v1/replays/{id}/cancel` | `202`; `409` if it already finished |
+| GET | `/admin/v1/replays/{id}/results` | the replayed response, duration, errors |
+
+Replay `options`: `timeoutMs` (100-60000, default 10000), `followRedirects`, `methodOverride`, `pathOverride`,
+`queryOverrides` (`null` removes a parameter), `headerOverrides`, `bodyOverrides` (a JSON merge patch; `null` removes a
+field), `confirmMutating`, `allowRedactedPlaceholders`, `compareResponse` (used from Phase 3).
+
+Job and result states follow the PRD: jobs are `QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`; results are
+`SUCCEEDED` (the target answered, whatever the status code), `FAILED`, `TIMED_OUT` or `SKIPPED`. On start-up the API
+marks jobs left over from a previous run as failed.
+
 ### Configuration
 
 | Variable | Used by | Default |
@@ -123,6 +190,9 @@ without one). Capture ids look like `cap_<uuid>`; a bare uuid is accepted too.
 | `UPSTREAM_TIMEOUT` | collector | `30s` (time to first response byte) |
 | `EXPOSE_CAPTURE_ID` | collector | `false` (adds an `X-Capture-Id` response header) |
 | `RUN_MIGRATIONS` | collector, api | `true` |
+| `REPLAY_WORKERS`, `REPLAY_QUEUE_SIZE` | api | 4, 100 |
+| `REPLAY_MAX_RESPONSE_BYTES` | api | 1048576 |
+| `ALLOW_PRODUCTION_REPLAY` | api | `false` |
 | `COLLECTOR_ADDR`, `API_ADDR`, `WORKER_ADDR` | each | `:8080`, `:8081`, `:8082` |
 
 ## Tests
@@ -134,7 +204,8 @@ make test-integration   # starts Postgres via compose, uses a separate replayflo
 
 Without Go: `docker run --rm -v "$PWD":/src -w /src golang:1.25 go test ./...`.
 The integration and storage tests skip themselves unless `REPLAYFLOW_TEST_DATABASE_URL` is set; they
-truncate the `captures` table, so point them at a throwaway database.
+truncate the capture, environment and replay tables, so point them at a throwaway database, and run the two
+packages one at a time (`-p 1`, which `make test-integration` does) because they share it.
 
 ## Design rules worth remembering (from the PRD)
 
