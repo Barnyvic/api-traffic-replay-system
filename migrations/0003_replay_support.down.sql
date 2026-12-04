@@ -1,3 +1,4 @@
+DROP INDEX IF EXISTS idx_environments_name_lower;
 DROP INDEX IF EXISTS idx_replay_jobs_environment;
 ALTER TABLE replay_results DROP COLUMN IF EXISTS completed_at;
 ALTER TABLE replay_results DROP COLUMN IF EXISTS started_at;

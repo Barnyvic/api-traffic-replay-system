@@ -10,3 +10,4 @@ ALTER TABLE replay_results ADD COLUMN started_at   TIMESTAMPTZ;
 ALTER TABLE replay_results ADD COLUMN completed_at TIMESTAMPTZ;
 
 CREATE INDEX idx_replay_jobs_environment ON replay_jobs (environment_id);
+CREATE UNIQUE INDEX idx_environments_name_lower ON environments (lower(name));

@@ -26,7 +26,7 @@ func testPool(t *testing.T) (*CaptureRepo, *pgxpool.Pool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if _, err := pool.Exec(context.Background(), `TRUNCATE captures CASCADE`); err != nil {
+	if _, err := pool.Exec(context.Background(), `TRUNCATE captures, environments, replay_jobs CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	return NewCaptureRepo(pool), pool
