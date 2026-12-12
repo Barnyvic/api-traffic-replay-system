@@ -61,6 +61,9 @@ func (m *memRepo) ListJobs(_ context.Context, f JobFilter) (JobPage, error) {
 		if f.Status != "" && j.Status != f.Status {
 			continue
 		}
+		if f.CollectionID != "" && j.CollectionID != f.CollectionID {
+			continue
+		}
 		out = append(out, j)
 	}
 	return JobPage{Items: out}, nil
@@ -75,7 +78,12 @@ func (m *memRepo) ListResults(_ context.Context, jobID string) ([]Result, error)
 			out = append(out, r)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Position != out[j].Position {
+			return out[i].Position < out[j].Position
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, nil
 }
 
@@ -94,6 +102,9 @@ func (m *memRepo) MarkJobRunning(_ context.Context, id string, at time.Time) (bo
 func (m *memRepo) SaveResult(_ context.Context, r Result) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if old, ok := m.results[r.ID]; ok { // like the real UPDATE, keep what was fixed when the job was created
+		r.Position, r.CreatedAt = old.Position, old.CreatedAt
+	}
 	m.results[r.ID] = r
 	return nil
 }
@@ -110,15 +121,39 @@ func (m *memRepo) SaveComparison(_ context.Context, id, status string, report js
 	return nil
 }
 
-func (m *memRepo) FinishJob(_ context.Context, id string, st JobStatus, c, f int, msg string, at time.Time) error {
+func (m *memRepo) UpdateProgress(_ context.Context, id string, p Progress) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j := m.jobs[id]
+	if j.Status != JobRunning {
+		return nil
+	}
+	j.Completed, j.Failed, j.Skipped = p.Completed, p.Failed, p.Skipped
+	m.jobs[id] = j
+	return nil
+}
+
+func (m *memRepo) FinishJob(_ context.Context, id string, st JobStatus, p Progress, msg string, at time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j := m.jobs[id]
 	if j.Status.Terminal() {
 		return nil
 	}
-	j.Status, j.Completed, j.Failed, j.ErrorMessage, j.CompletedAt = st, c, f, msg, &at
+	j.Status, j.Completed, j.Failed, j.Skipped, j.ErrorMessage, j.CompletedAt = st, p.Completed, p.Failed, p.Skipped, msg, &at
 	m.jobs[id] = j
+	return nil
+}
+
+func (m *memRepo) FailUnfinished(_ context.Context, jobID string, st ResultStatus, msg string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, r := range m.results {
+		if r.JobID == jobID && (r.Status == ResultPending || r.Status == ResultRunning) {
+			r.Status, r.ErrorMessage, r.CompletedAt = st, msg, &at
+			m.results[k] = r
+		}
+	}
 	return nil
 }
 
@@ -430,7 +465,7 @@ func TestUnresolvedRedactionsSkipTheReplay(t *testing.T) {
 	if res.Status != ResultSkipped || !strings.Contains(res.ErrorMessage, "body:$.pin") {
 		t.Fatalf("result = %+v", res)
 	}
-	if done.Status != JobFailed || done.Failed != 1 {
+	if done.Status != JobFailed || done.Failed != 0 || done.Skipped != 1 {
 		t.Fatalf("job = %+v", done)
 	}
 	select {

@@ -20,6 +20,7 @@ import (
 
 	"github.com/Barnyvic/api-traffic-replay-system/internal/admin"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/capture"
+	"github.com/Barnyvic/api-traffic-replay-system/internal/collection"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/collector"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/comparator"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/environment"
@@ -75,7 +76,7 @@ func newStack(t *testing.T, o opts) *stack {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(context.Background(), `TRUNCATE captures, environments, replay_jobs CASCADE`); err != nil {
+	if _, err := pool.Exec(context.Background(), `TRUNCATE captures, environments, replay_jobs, collections CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -105,13 +106,14 @@ func newStack(t *testing.T, o opts) *stack {
 		t.Fatal(err)
 	}
 	envRepo := storage.NewEnvironmentRepo(pool)
+	collections := collection.NewService(storage.NewCollectionRepo(pool), capture.NewID)
 	ignore, err := comparator.ParsePaths(o.ignorePaths)
 	if err != nil {
 		t.Fatal(err)
 	}
 	replays, err := replay.NewService(replay.ServiceConfig{
-		IgnorePaths: ignore,
-		Repo:        storage.NewReplayRepo(pool), Envs: envRepo, Captures: repo, Policy: sanitization.Default(),
+		IgnorePaths: ignore, Collections: collections,
+		Repo: storage.NewReplayRepo(pool), Envs: envRepo, Captures: repo, Policy: sanitization.Default(),
 		Engine: replay.NewEngine(sanitization.Default(), 0), Logger: quiet, Workers: 2, QueueSize: 20,
 	})
 	if err != nil {
@@ -119,7 +121,7 @@ func newStack(t *testing.T, o opts) *stack {
 	}
 	adm, err := admin.New(admin.Config{
 		Captures: repo, Environments: environment.NewService(envRepo, false, capture.NewID), Replays: replays,
-		Token: adminToken, Logger: quiet,
+		Collections: collections, Token: adminToken, Logger: quiet,
 	})
 	if err != nil {
 		t.Fatal(err)

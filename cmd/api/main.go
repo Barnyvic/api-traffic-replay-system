@@ -13,6 +13,7 @@ import (
 
 	"github.com/Barnyvic/api-traffic-replay-system/internal/admin"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/capture"
+	"github.com/Barnyvic/api-traffic-replay-system/internal/collection"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/comparator"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/config"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/environment"
@@ -42,6 +43,7 @@ func run(logger *slog.Logger) error {
 		maxResponse     = env.Int64("REPLAY_MAX_RESPONSE_BYTES", replay.DefaultMaxResponseBytes)
 		allowProduction = env.Bool("ALLOW_PRODUCTION_REPLAY", false)
 		ignoreRaw       = env.String("COMPARE_IGNORE_PATHS", "")
+		maxConcurrency  = env.Int("REPLAY_MAX_CONCURRENCY", replay.DefaultMaxConcurrency)
 	)
 	if err := env.Err(); err != nil {
 		return err
@@ -66,6 +68,7 @@ func run(logger *slog.Logger) error {
 	defer pool.Close()
 
 	captures := storage.NewCaptureRepo(pool)
+	collections := collection.NewService(storage.NewCollectionRepo(pool), capture.NewID)
 	envRepo := storage.NewEnvironmentRepo(pool)
 	environments := environment.NewService(envRepo, allowProduction, capture.NewID)
 	if allowProduction {
@@ -84,7 +87,9 @@ func run(logger *slog.Logger) error {
 		Workers:   replayWorkers,
 		QueueSize: replayQueue,
 
-		IgnorePaths: ignorePaths,
+		IgnorePaths:    ignorePaths,
+		Collections:    collections,
+		MaxConcurrency: maxConcurrency,
 	})
 	if err != nil {
 		return err
@@ -99,6 +104,7 @@ func run(logger *slog.Logger) error {
 		Captures:     captures,
 		Environments: environments,
 		Replays:      replays,
+		Collections:  collections,
 		Token:        adminToken,
 		Logger:       logger,
 	})

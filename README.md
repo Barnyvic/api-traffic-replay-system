@@ -7,7 +7,7 @@ The full spec is in [`docs/ReplayFlow_PRD.docx`](docs/ReplayFlow_PRD.docx). Read
 
 ## Status
 
-Phases 1 (capture), 2 (replay) and 3 (comparison) are built. Progress against the PRD's MVP build order (section 14.1):
+Phases 1 (capture), 2 (replay), 3 (comparison) and 4 (collections and advanced replay) are built. Progress against the PRD's MVP build order (section 14.1):
 
 - [x] 1. Two simple test services: a source API and a replay target (`examples/`)
 - [x] 2. Go collector that forwards a request and captures the response
@@ -164,8 +164,14 @@ without one). Capture ids look like `cap_<uuid>`; a bare uuid is accepted too.
 | GET | `/admin/v1/environments`, `/admin/v1/environments/{id}` | ids look like `env_<uuid>` |
 | PATCH | `/admin/v1/environments/{id}` | partial update; every change is re-validated |
 | DELETE | `/admin/v1/environments/{id}` | `409` if it has replay history: disable it instead |
-| POST | `/admin/v1/replays` | `captureId`, `environmentId`, `options` (below); returns `202` |
-| GET | `/admin/v1/replays`, `/admin/v1/replays/{id}` | list filters: `status`, `environmentId`, `limit`, `cursor` |
+| POST | `/admin/v1/collections` | `name`, `description`, `captureIds`; ids look like `col_<uuid>` |
+| GET | `/admin/v1/collections`, `/admin/v1/collections/{id}` | with the capture count |
+| DELETE | `/admin/v1/collections/{id}` | `204`; replay history is kept |
+| GET | `/admin/v1/collections/{id}/captures` | member ids in replay order |
+| POST | `/admin/v1/collections/{id}/captures` | `captureIds` to add (duplicates ignored) |
+| DELETE | `/admin/v1/collections/{id}/captures/{captureId}` | `204`; `404` if it is not a member |
+| POST | `/admin/v1/replays` | `environmentId` plus **either** `captureId` **or** `collectionId`, `options` (below), and for collections `mode` and `concurrency`; returns `202` |
+| GET | `/admin/v1/replays`, `/admin/v1/replays/{id}` | list filters: `status`, `environmentId`, `collectionId`, `limit`, `cursor` |
 | POST | `/admin/v1/replays/{id}/cancel` | `202`; `409` if it already finished |
 | GET | `/admin/v1/replays/{id}/results` | the replayed response, duration, errors, `comparisonStatus` |
 | GET | `/admin/v1/replays/{id}/comparison` | the comparison report: a summary plus the differences per result |
@@ -173,11 +179,34 @@ without one). Capture ids look like `cap_<uuid>`; a bare uuid is accepted too.
 
 Replay `options`: `timeoutMs` (100-60000, default 10000), `followRedirects`, `methodOverride`, `pathOverride`,
 `queryOverrides` (`null` removes a parameter), `headerOverrides`, `bodyOverrides` (a JSON merge patch; `null` removes a
-field), `confirmMutating`, `allowRedactedPlaceholders`, `compareResponse` (compare the replayed response with the original; see below).
+field), `confirmMutating`, `allowRedactedPlaceholders`, `compareResponse` (compare the replayed response with the original; see below), `stopOnFailure` (collections only; see below).
 
-Job and result states follow the PRD: jobs are `QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`; results are
-`SUCCEEDED` (the target answered, whatever the status code), `FAILED`, `TIMED_OUT` or `SKIPPED`. On start-up the API
-marks jobs left over from a previous run as failed.
+Job and result states follow the PRD: jobs are `QUEUED`, `RUNNING`, `COMPLETED`, `PARTIALLY_COMPLETED`, `FAILED`,
+`CANCELLED`; results are `SUCCEEDED` (the target answered, whatever the status code), `FAILED`, `TIMED_OUT` or
+`SKIPPED`. On start-up the API marks jobs left over from a previous run as failed.
+
+### Collections and sequence replay
+
+A collection is a named, reusable set of captures (at most 1000), added by capture id. Replaying one creates a single
+job with one result per capture, listed by `position`.
+
+- **Replay order** is the order the requests originally arrived in (capture time, then id), not the order they were
+  added to the collection.
+- **`mode: "SEQUENTIAL"`** (the default) sends one request at a time in that order, so a workflow that depends on
+  earlier requests behaves as it did originally. `orderingGuaranteed` is `true`.
+- **`mode: "CONCURRENT"`** with `concurrency` (default 4, at most `REPLAY_MAX_CONCURRENCY`) is for independent
+  requests. Requests *start* in capture order but may run and finish in any order, and the job says
+  `orderingGuaranteed: false`.
+- **Progress**: `GET /admin/v1/replays/{id}` reports `completedRequests`, `failedRequests`, `skippedRequests` and a
+  `progress` object (`done`, `remaining`, `percent`) while the job runs.
+- **Failures**: by default the job carries on after a failed or timed-out request. With `options.stopOnFailure`,
+  requests that have not started are `SKIPPED` once one fails. A job where every request succeeded is `COMPLETED`,
+  one where none did is `FAILED`, anything in between is `PARTIALLY_COMPLETED`.
+- **Cancellation** (`POST .../cancel`) stops in-flight requests and marks the rest `SKIPPED`; the job ends `CANCELLED`.
+- **Policy** is applied to every member: a method the environment does not allow, or a `POST`/`PUT`/`PATCH`/`DELETE`
+  without `confirmMutating`, gives that request a `SKIPPED` result with the reason and the rest still run.
+  `methodOverride` and `pathOverride` are rejected for collections.
+- Pause and resume are not implemented yet.
 
 ### Comparing responses
 
@@ -214,6 +243,7 @@ cannot be compared.
 | `EXPOSE_CAPTURE_ID` | collector | `false` (adds an `X-Capture-Id` response header) |
 | `RUN_MIGRATIONS` | collector, api | `true` |
 | `REPLAY_WORKERS`, `REPLAY_QUEUE_SIZE` | api | 4, 100 |
+| `REPLAY_MAX_CONCURRENCY` | api | 10 (most concurrent requests one collection job may ask for; at most workers x this are in flight overall) |
 | `REPLAY_MAX_RESPONSE_BYTES` | api | 1048576 |
 | `ALLOW_PRODUCTION_REPLAY` | api | `false` |
 | `COMPARE_IGNORE_PATHS` | api | empty, e.g. `$.createdAt,$.items[*].id` |

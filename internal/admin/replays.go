@@ -6,9 +6,11 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Barnyvic/api-traffic-replay-system/internal/capture"
+	"github.com/Barnyvic/api-traffic-replay-system/internal/collection"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/environment"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/replay"
 )
@@ -36,21 +38,53 @@ type replayView struct {
 	Total         int              `json:"totalRequests"`
 	Completed     int              `json:"completedRequests"`
 	Failed        int              `json:"failedRequests"`
-	Options       json.RawMessage  `json:"options,omitempty"`
-	ErrorMessage  string           `json:"errorMessage,omitempty"`
-	StartedAt     *time.Time       `json:"startedAt,omitempty"`
-	CompletedAt   *time.Time       `json:"completedAt,omitempty"`
-	CreatedAt     time.Time        `json:"createdAt"`
+	Skipped       int              `json:"skippedRequests"`
+	Mode          replay.JobMode   `json:"mode"`
+	// OrderingGuaranteed is false for CONCURRENT jobs: requests start in capture order but may run and finish in any order.
+	OrderingGuaranteed bool            `json:"orderingGuaranteed"`
+	CollectionID       string          `json:"collectionId,omitempty"`
+	Progress           progressView    `json:"progress"`
+	Options            json.RawMessage `json:"options,omitempty"`
+	ErrorMessage       string          `json:"errorMessage,omitempty"`
+	StartedAt          *time.Time      `json:"startedAt,omitempty"`
+	CompletedAt        *time.Time      `json:"completedAt,omitempty"`
+	CreatedAt          time.Time       `json:"createdAt"`
+}
+
+type progressView struct {
+	Total     int `json:"total"`
+	Done      int `json:"done"` // succeeded + failed + skipped
+	Remaining int `json:"remaining"`
+	Percent   int `json:"percent"`
+}
+
+func viewProgress(j replay.Job) progressView {
+	done := j.Completed + j.Failed + j.Skipped
+	if done > j.Total {
+		done = j.Total
+	}
+	p := progressView{Total: j.Total, Done: done, Remaining: j.Total - done}
+	switch {
+	case j.Total > 0:
+		p.Percent = done * 100 / j.Total
+	case j.Status.Terminal():
+		p.Percent = 100
+	}
+	return p
 }
 
 func viewReplay(j replay.Job, captureID string) replayView {
 	v := replayView{
 		ID: ReplayIDPrefix + j.ID, EnvironmentID: EnvironmentIDPrefix + j.EnvironmentID, Status: j.Status,
-		Concurrency: j.Concurrency, Total: j.Total, Completed: j.Completed, Failed: j.Failed, Options: j.Options,
+		Concurrency: j.Concurrency, Total: j.Total, Completed: j.Completed, Failed: j.Failed, Skipped: j.Skipped,
+		Mode: j.Mode, OrderingGuaranteed: j.Mode.OrderingGuaranteed(), Progress: viewProgress(j), Options: j.Options,
 		ErrorMessage: j.ErrorMessage, StartedAt: j.StartedAt, CompletedAt: j.CompletedAt, CreatedAt: j.CreatedAt,
 	}
 	if captureID != "" {
 		v.CaptureID = IDPrefix + captureID
+	}
+	if j.CollectionID != "" {
+		v.CollectionID = CollectionIDPrefix + j.CollectionID
 	}
 	return v
 }
@@ -59,6 +93,7 @@ type resultView struct {
 	ID                  string              `json:"id"`
 	ReplayID            string              `json:"replayId"`
 	CaptureID           string              `json:"captureId"`
+	Position            int                 `json:"position"`
 	Status              replay.ResultStatus `json:"status"`
 	TargetURL           string              `json:"targetUrl,omitempty"`
 	StatusCode          int                 `json:"statusCode,omitempty"`
@@ -75,7 +110,7 @@ type resultView struct {
 
 func viewResult(r replay.Result) resultView {
 	return resultView{
-		ID: ResultIDPrefix + r.ID, ReplayID: ReplayIDPrefix + r.JobID, CaptureID: IDPrefix + r.CaptureID, Status: r.Status,
+		ID: ResultIDPrefix + r.ID, ReplayID: ReplayIDPrefix + r.JobID, CaptureID: IDPrefix + r.CaptureID, Position: r.Position, Status: r.Status,
 		TargetURL: r.TargetURL, StatusCode: r.StatusCode, ResponseHeaders: r.ResponseHeaders, ResponseBody: r.ResponseBody,
 		ResponseBodyOmitted: r.ResponseBodyOmitted, DurationMs: r.DurationMs, ComparisonStatus: r.ComparisonStatus, ErrorMessage: r.ErrorMessage,
 		AttemptCount: r.AttemptCount, StartedAt: r.StartedAt, CompletedAt: r.CompletedAt,
@@ -84,8 +119,11 @@ func viewResult(r replay.Result) resultView {
 
 type createReplayRequest struct {
 	CaptureID     string         `json:"captureId"`
+	CollectionID  string         `json:"collectionId"`
 	EnvironmentID string         `json:"environmentId"`
 	Options       replay.Options `json:"options"`
+	Mode          replay.JobMode `json:"mode"`
+	Concurrency   int            `json:"concurrency"`
 }
 
 func (a *API) createReplay(w http.ResponseWriter, r *http.Request) {
@@ -93,14 +131,24 @@ func (a *API) createReplay(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &req) {
 		return
 	}
-	if req.CaptureID == "" || req.EnvironmentID == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "captureId and environmentId are required")
+	if req.EnvironmentID == "" || (req.CaptureID == "") == (req.CollectionID == "") {
+		writeError(w, http.StatusBadRequest, "invalid_request", "environmentId and exactly one of captureId or collectionId are required")
 		return
 	}
-	captureID := ParseID(req.CaptureID)
+	if req.CaptureID != "" && (req.Mode != "" || req.Concurrency != 0) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "mode and concurrency only apply when replaying a collection")
+		return
+	}
+	req.Mode = replay.JobMode(strings.ToUpper(string(req.Mode)))
+	captureID := ""
+	if req.CaptureID != "" {
+		captureID = ParseID(req.CaptureID)
+	}
 
 	job, err := a.replays.Create(r.Context(), replay.CreateInput{
-		CaptureID: captureID, EnvironmentID: stripPrefix(req.EnvironmentID, EnvironmentIDPrefix), Options: req.Options,
+		CaptureID: captureID, CollectionID: stripPrefix(req.CollectionID, CollectionIDPrefix),
+		EnvironmentID: stripPrefix(req.EnvironmentID, EnvironmentIDPrefix), Options: req.Options,
+		Mode: req.Mode, Concurrency: req.Concurrency,
 	})
 	if err != nil {
 		a.replayError(w, r, err)
@@ -113,6 +161,7 @@ func (a *API) listReplays(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := replay.JobFilter{
 		EnvironmentID: stripPrefix(q.Get("environmentId"), EnvironmentIDPrefix),
+		CollectionID:  stripPrefix(q.Get("collectionId"), CollectionIDPrefix),
 		Cursor:        q.Get("cursor"),
 	}
 	if v := q.Get("status"); v != "" {
@@ -244,6 +293,12 @@ func (a *API) replayError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, http.StatusConflict, "environment_disabled", "the environment is disabled for replay")
 	case errors.Is(err, replay.ErrCredentialMissing):
 		writeError(w, http.StatusUnprocessableEntity, "credential_unavailable", "the environment's credential reference is not available on this deployment")
+	case errors.Is(err, collection.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "collection not found")
+	case errors.Is(err, replay.ErrEmptyCollection):
+		writeError(w, http.StatusUnprocessableEntity, "collection_empty", "the collection has no captures to replay")
+	case errors.Is(err, replay.ErrCollectionsDisabled):
+		writeError(w, http.StatusNotImplemented, "not_implemented", "collection replay is not available on this deployment")
 	case errors.Is(err, replay.ErrNotFinished):
 		writeError(w, http.StatusConflict, "conflict", "the replay job has not finished yet")
 	case errors.Is(err, replay.ErrAlreadyFinished):
