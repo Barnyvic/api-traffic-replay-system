@@ -69,6 +69,8 @@ func New(cfg Config) (http.Handler, error) {
 		mux.HandleFunc("GET /admin/v1/replays/{id}", a.getReplay)
 		mux.HandleFunc("POST /admin/v1/replays/{id}/cancel", a.cancelReplay)
 		mux.HandleFunc("GET /admin/v1/replays/{id}/results", a.replayResults)
+		mux.HandleFunc("GET /admin/v1/replays/{id}/comparison", a.getComparison)
+		mux.HandleFunc("POST /admin/v1/replays/{id}/comparison", a.recompare)
 	}
 
 	return a.protect(mux), nil

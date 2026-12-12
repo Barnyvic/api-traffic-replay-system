@@ -40,6 +40,7 @@ var (
 	ErrCredentialMissing   = errors.New("the environment's credential reference is not available")
 	ErrQueueFull           = errors.New("replay queue is full")
 	ErrClosed              = errors.New("replay runner is shutting down")
+	ErrNotFinished         = errors.New("replay job has not finished yet")
 )
 
 type Job struct {
@@ -68,6 +69,8 @@ type Result struct {
 	ResponseBody        json.RawMessage     `json:"responseBody,omitempty"`
 	ResponseBodyOmitted string              `json:"responseBodyOmitted,omitempty"`
 	DurationMs          int64               `json:"durationMs,omitempty"`
+	ComparisonStatus    string              `json:"comparisonStatus,omitempty"`
+	Comparison          json.RawMessage     `json:"comparison,omitempty"`
 	ErrorMessage        string              `json:"errorMessage,omitempty"`
 	AttemptCount        int                 `json:"attemptCount"`
 	StartedAt           *time.Time          `json:"startedAt,omitempty"`
@@ -95,6 +98,8 @@ type Repository interface {
 
 	MarkJobRunning(ctx context.Context, id string, at time.Time) (bool, error)
 	SaveResult(ctx context.Context, r Result) error
+	// SaveComparison replaces the stored comparison of one result; used when a comparison is recomputed.
+	SaveComparison(ctx context.Context, resultID, status string, report json.RawMessage) error
 	FinishJob(ctx context.Context, id string, status JobStatus, completed, failed int, errMsg string, at time.Time) error
 	CancelQueued(ctx context.Context, id string, at time.Time) (bool, error)
 	FailInterrupted(ctx context.Context, at time.Time) (int, error)

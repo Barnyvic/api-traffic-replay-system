@@ -3,14 +3,17 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Barnyvic/api-traffic-replay-system/internal/admin"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/capture"
+	"github.com/Barnyvic/api-traffic-replay-system/internal/comparator"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/config"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/environment"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/replay"
@@ -38,9 +41,14 @@ func run(logger *slog.Logger) error {
 		replayQueue     = env.Int("REPLAY_QUEUE_SIZE", 100)
 		maxResponse     = env.Int64("REPLAY_MAX_RESPONSE_BYTES", replay.DefaultMaxResponseBytes)
 		allowProduction = env.Bool("ALLOW_PRODUCTION_REPLAY", false)
+		ignoreRaw       = env.String("COMPARE_IGNORE_PATHS", "")
 	)
 	if err := env.Err(); err != nil {
 		return err
+	}
+	ignorePaths, err := comparator.ParsePaths(strings.Split(ignoreRaw, ","))
+	if err != nil {
+		return fmt.Errorf("COMPARE_IGNORE_PATHS: %w", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -75,6 +83,8 @@ func run(logger *slog.Logger) error {
 		Logger:    logger,
 		Workers:   replayWorkers,
 		QueueSize: replayQueue,
+
+		IgnorePaths: ignorePaths,
 	})
 	if err != nil {
 		return err

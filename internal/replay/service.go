@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Barnyvic/api-traffic-replay-system/internal/capture"
+	"github.com/Barnyvic/api-traffic-replay-system/internal/comparator"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/environment"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/sanitization"
 )
@@ -29,6 +30,9 @@ type ServiceConfig struct {
 	Logger    *slog.Logger
 	Workers   int
 	QueueSize int
+
+	// IgnorePaths are JSON paths left out of every comparison (timestamps, generated IDs).
+	IgnorePaths []comparator.Path
 
 	NewID func() string
 	Now   func() time.Time
@@ -400,4 +404,58 @@ func (s *Service) execute(ctx context.Context, t task, res *Result) {
 	res.ErrorMessage = strings.TrimSpace(out.Error)
 	started, completed := out.StartedAt, out.CompletedAt
 	res.StartedAt, res.CompletedAt = &started, &completed
+
+	if t.opts.CompareResponse {
+		res.ComparisonStatus, res.Comparison = s.compare(c, *res)
+	}
+}
+
+// compare never fails the replay: whatever goes wrong becomes the comparison's own status.
+func (s *Service) compare(c capture.Capture, res Result) (string, json.RawMessage) {
+	var rep comparator.Report
+	if res.Status != ResultSucceeded {
+		rep = comparator.Skipped("the replay did not get a response from the target")
+	} else {
+		rep = comparator.Compare(
+			comparator.Response{StatusCode: c.ResponseStatus, Body: c.ResponseBody, BodyOmitted: c.ResponseBodyOmitted, DurationMs: c.DurationMs},
+			comparator.Response{StatusCode: res.StatusCode, Body: res.ResponseBody, BodyOmitted: res.ResponseBodyOmitted, DurationMs: res.DurationMs},
+			comparator.Options{IgnorePaths: s.cfg.IgnorePaths},
+		)
+	}
+	raw, err := json.Marshal(rep)
+	if err != nil {
+		return string(comparator.Error), nil
+	}
+	return string(rep.Status), raw
+}
+
+// Recompare recomputes the comparison of every result of a finished job from the stored responses, using the current
+// ignore paths. It sends no traffic.
+func (s *Service) Recompare(ctx context.Context, jobID string) ([]Result, error) {
+	job, err := s.cfg.Repo.GetJob(ctx, jobID)
+	if err != nil {
+		return nil, err
+	}
+	if !job.Status.Terminal() {
+		return nil, ErrNotFinished
+	}
+	results, err := s.cfg.Repo.ListResults(ctx, jobID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range results {
+		res := &results[i]
+		c, err := s.cfg.Captures.Get(ctx, res.CaptureID)
+		if err != nil {
+			rep := comparator.Report{Status: comparator.Error, Reason: "the original capture is no longer available", Differences: []comparator.Difference{}}
+			raw, _ := json.Marshal(rep)
+			res.ComparisonStatus, res.Comparison = string(rep.Status), raw
+		} else {
+			res.ComparisonStatus, res.Comparison = s.compare(c, *res)
+		}
+		if err := s.cfg.Repo.SaveComparison(ctx, res.ID, res.ComparisonStatus, res.Comparison); err != nil {
+			return nil, err
+		}
+	}
+	return results, nil
 }

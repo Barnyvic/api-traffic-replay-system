@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Barnyvic/api-traffic-replay-system/internal/capture"
+	"github.com/Barnyvic/api-traffic-replay-system/internal/comparator"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/environment"
 )
 
@@ -94,6 +95,18 @@ func (m *memRepo) SaveResult(_ context.Context, r Result) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.results[r.ID] = r
+	return nil
+}
+
+func (m *memRepo) SaveComparison(_ context.Context, id, status string, report json.RawMessage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.results[id]
+	if !ok {
+		return errors.New("no such result")
+	}
+	r.ComparisonStatus, r.Comparison = status, report
+	m.results[id] = r
 	return nil
 }
 
@@ -203,6 +216,7 @@ type rigOpts struct {
 	queue   int
 	env     func(*environment.Environment)
 	capture func(*capture.Capture)
+	ignore  []comparator.Path
 }
 
 func newRig(t *testing.T, o rigOpts) *rig {
@@ -250,7 +264,7 @@ func newRig(t *testing.T, o rigOpts) *rig {
 		Repo: r.repo, Envs: r.envs, Captures: r.caps, Policy: policy,
 		Creds:  environment.EnvCredentials{Lookup: func(k string) (string, bool) { v, ok := r.creds[k]; return v, ok }},
 		Engine: NewEngine(policy, 4096), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Workers: o.workers, QueueSize: o.queue,
+		Workers: o.workers, QueueSize: o.queue, IgnorePaths: o.ignore,
 		NewID: func() string { n++; return fmt.Sprintf("id-%03d", n) },
 	})
 	if err != nil {

@@ -72,6 +72,10 @@ func (f *fakeReplays) Results(_ context.Context, id string) ([]replay.Result, er
 	f.gotID = id
 	return f.results, f.err
 }
+func (f *fakeReplays) Recompare(_ context.Context, id string) ([]replay.Result, error) {
+	f.gotID = id
+	return f.results, f.err
+}
 func (f *fakeReplays) Cancel(_ context.Context, id string) (replay.Job, error) {
 	f.gotID = id
 	return f.job, f.err
@@ -137,6 +141,7 @@ func TestNewEndpointsRequireAuthentication(t *testing.T) {
 		{"PATCH", "/admin/v1/environments/" + envUUID}, {"DELETE", "/admin/v1/environments/" + envUUID},
 		{"POST", "/admin/v1/replays"}, {"GET", "/admin/v1/replays"}, {"GET", "/admin/v1/replays/" + jobUUID},
 		{"POST", "/admin/v1/replays/" + jobUUID + "/cancel"}, {"GET", "/admin/v1/replays/" + jobUUID + "/results"},
+		{"GET", "/admin/v1/replays/" + jobUUID + "/comparison"}, {"POST", "/admin/v1/replays/" + jobUUID + "/comparison"},
 	} {
 		req := httptest.NewRequest(ep[0], ep[1], strings.NewReader(`{}`))
 		rec := httptest.NewRecorder()
@@ -399,5 +404,39 @@ func TestReplayViewsExposeNoRawIDsOrSecrets(t *testing.T) {
 	body := rec.Body.String()
 	if strings.Contains(body, `"id":"`+jobUUID) || !strings.Contains(body, `[REDACTED]`) {
 		t.Fatalf("body = %s", body)
+	}
+}
+
+func TestComparisonReport(t *testing.T) {
+	h, _, fr := fullAPI(t)
+	fr.results = []replay.Result{
+		{ID: "r1", JobID: jobUUID, CaptureID: capUUID, Status: replay.ResultSucceeded, ComparisonStatus: "MISMATCH",
+			Comparison: json.RawMessage(`{"status":"MISMATCH","differences":[{"path":"$.id","kind":"changed"}]}`)},
+		{ID: "r2", JobID: jobUUID, CaptureID: capUUID, Status: replay.ResultSucceeded, ComparisonStatus: "MATCH"},
+		{ID: "r3", JobID: jobUUID, CaptureID: capUUID, Status: replay.ResultSucceeded},
+	}
+	for _, method := range []string{"GET", "POST"} {
+		rec := send(h, method, "/admin/v1/replays/"+ReplayIDPrefix+jobUUID+"/comparison", "")
+		if rec.Code != 200 || fr.gotID != jobUUID {
+			t.Fatalf("%s = %d id=%q %s", method, rec.Code, fr.gotID, rec.Body)
+		}
+		body := decode(t, rec)
+		sum := body["summary"].(map[string]any)
+		if body["replayId"] != ReplayIDPrefix+jobUUID || sum["MISMATCH"] != float64(1) || sum["MATCH"] != float64(1) || sum["NOT_COMPARED"] != float64(1) {
+			t.Errorf("%s body = %v", method, body)
+		}
+		first := body["results"].([]any)[0].(map[string]any)
+		if first["resultId"] != ResultIDPrefix+"r1" || first["comparison"].(map[string]any)["status"] != "MISMATCH" {
+			t.Errorf("%s first = %v", method, first)
+		}
+	}
+
+	fr.err = replay.ErrNotFinished
+	if rec := send(h, "POST", "/admin/v1/replays/"+jobUUID+"/comparison", ""); rec.Code != 409 {
+		t.Errorf("unfinished = %d", rec.Code)
+	}
+	fr.err = replay.ErrJobNotFound
+	if rec := send(h, "GET", "/admin/v1/replays/"+jobUUID+"/comparison", ""); rec.Code != 404 {
+		t.Errorf("unknown = %d", rec.Code)
 	}
 }

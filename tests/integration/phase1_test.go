@@ -21,6 +21,7 @@ import (
 	"github.com/Barnyvic/api-traffic-replay-system/internal/admin"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/capture"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/collector"
+	"github.com/Barnyvic/api-traffic-replay-system/internal/comparator"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/environment"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/replay"
 	"github.com/Barnyvic/api-traffic-replay-system/internal/sanitization"
@@ -48,6 +49,7 @@ type opts struct {
 	upstreamWait time.Duration
 	slowStore    time.Duration
 	closePool    bool
+	ignorePaths  []string
 }
 
 type slowStore struct {
@@ -103,8 +105,13 @@ func newStack(t *testing.T, o opts) *stack {
 		t.Fatal(err)
 	}
 	envRepo := storage.NewEnvironmentRepo(pool)
+	ignore, err := comparator.ParsePaths(o.ignorePaths)
+	if err != nil {
+		t.Fatal(err)
+	}
 	replays, err := replay.NewService(replay.ServiceConfig{
-		Repo: storage.NewReplayRepo(pool), Envs: envRepo, Captures: repo, Policy: sanitization.Default(),
+		IgnorePaths: ignore,
+		Repo:        storage.NewReplayRepo(pool), Envs: envRepo, Captures: repo, Policy: sanitization.Default(),
 		Engine: replay.NewEngine(sanitization.Default(), 0), Logger: quiet, Workers: 2, QueueSize: 20,
 	})
 	if err != nil {
