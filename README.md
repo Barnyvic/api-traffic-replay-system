@@ -7,7 +7,7 @@ The full spec is in [`docs/ReplayFlow_PRD.docx`](docs/ReplayFlow_PRD.docx). Read
 
 ## Status
 
-Phases 1 (capture) and 2 (replay) are built. Progress against the PRD's MVP build order (section 14.1):
+Phases 1 (capture), 2 (replay) and 3 (comparison) are built. Progress against the PRD's MVP build order (section 14.1):
 
 - [x] 1. Two simple test services: a source API and a replay target (`examples/`)
 - [x] 2. Go collector that forwards a request and captures the response
@@ -15,7 +15,7 @@ Phases 1 (capture) and 2 (replay) are built. Progress against the PRD's MVP buil
 - [x] 4. Endpoint to retrieve a capture by ID
 - [x] 5. Replay endpoint that sends the stored request to localhost
 - [x] 6. Persist the replay result
-- [ ] 7. Status-code and JSON response comparison
+- [x] 7. Status-code and JSON response comparison
 - [ ] 8. Integration tests: failures, timeouts, large payloads, redaction (capture side done)
 
 ## How capture works
@@ -167,15 +167,38 @@ without one). Capture ids look like `cap_<uuid>`; a bare uuid is accepted too.
 | POST | `/admin/v1/replays` | `captureId`, `environmentId`, `options` (below); returns `202` |
 | GET | `/admin/v1/replays`, `/admin/v1/replays/{id}` | list filters: `status`, `environmentId`, `limit`, `cursor` |
 | POST | `/admin/v1/replays/{id}/cancel` | `202`; `409` if it already finished |
-| GET | `/admin/v1/replays/{id}/results` | the replayed response, duration, errors |
+| GET | `/admin/v1/replays/{id}/results` | the replayed response, duration, errors, `comparisonStatus` |
+| GET | `/admin/v1/replays/{id}/comparison` | the comparison report: a summary plus the differences per result |
+| POST | `/admin/v1/replays/{id}/comparison` | recompute the report from stored responses with the current ignore paths; sends no traffic; `409` until the job finishes |
 
 Replay `options`: `timeoutMs` (100-60000, default 10000), `followRedirects`, `methodOverride`, `pathOverride`,
 `queryOverrides` (`null` removes a parameter), `headerOverrides`, `bodyOverrides` (a JSON merge patch; `null` removes a
-field), `confirmMutating`, `allowRedactedPlaceholders`, `compareResponse` (used from Phase 3).
+field), `confirmMutating`, `allowRedactedPlaceholders`, `compareResponse` (compare the replayed response with the original; see below).
 
 Job and result states follow the PRD: jobs are `QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`; results are
 `SUCCEEDED` (the target answered, whatever the status code), `FAILED`, `TIMED_OUT` or `SKIPPED`. On start-up the API
 marks jobs left over from a previous run as failed.
+
+### Comparing responses
+
+With `compareResponse: true` each replay is compared with the original response as soon as it finishes. The
+comparison is a pure function of the two stored responses, so it can be recomputed (the `POST .../comparison` call)
+after changing `COMPARE_IGNORE_PATHS`.
+
+- **Status code** differences are reported as kind `status_code`.
+- **JSON bodies** are compared structurally. Object keys are order-independent, arrays are compared by position, and
+  `1` equals `1.0`. Differences are `changed`, `type_changed`, `missing` (only in the original) or `added` (only in
+  the replay), each with a path such as `$.items[2].id`. Large values are replaced by a size note, and a report holds
+  at most 100 differences (`truncated` is set when there were more).
+- **Ignored paths** (`COMPARE_IGNORE_PATHS`, comma separated) leave dynamic fields such as timestamps and generated
+  ids out of the comparison. Syntax: `$.createdAt`, `$.items[*].id`, `$.meta.*`, `$['odd.key']`. Ignoring a path
+  ignores everything below it.
+- **Latency** is reported (`originalMs`, `replayedMs`, `deltaMs`) but never changes the status.
+- Both bodies are stored redacted by the same policy, so a redacted field never shows up as a difference.
+
+Comparison status is `MATCH`, `MISMATCH`, `NOT_COMPARABLE` (the replay got no response, or a body was not stored, for
+example because it was too large or not JSON) or `ERROR`. A status-code difference is still a `MISMATCH` when a body
+cannot be compared.
 
 ### Configuration
 
@@ -193,6 +216,7 @@ marks jobs left over from a previous run as failed.
 | `REPLAY_WORKERS`, `REPLAY_QUEUE_SIZE` | api | 4, 100 |
 | `REPLAY_MAX_RESPONSE_BYTES` | api | 1048576 |
 | `ALLOW_PRODUCTION_REPLAY` | api | `false` |
+| `COMPARE_IGNORE_PATHS` | api | empty, e.g. `$.createdAt,$.items[*].id` |
 | `COLLECTOR_ADDR`, `API_ADDR`, `WORKER_ADDR` | each | `:8080`, `:8081`, `:8082` |
 
 ## Tests

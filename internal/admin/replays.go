@@ -24,6 +24,7 @@ type ReplayService interface {
 	List(ctx context.Context, f replay.JobFilter) (replay.JobPage, error)
 	Results(ctx context.Context, jobID string) ([]replay.Result, error)
 	Cancel(ctx context.Context, id string) (replay.Job, error)
+	Recompare(ctx context.Context, jobID string) ([]replay.Result, error)
 }
 
 type replayView struct {
@@ -65,6 +66,7 @@ type resultView struct {
 	ResponseBody        json.RawMessage     `json:"responseBody,omitempty"`
 	ResponseBodyOmitted string              `json:"responseBodyOmitted,omitempty"`
 	DurationMs          int64               `json:"durationMs"`
+	ComparisonStatus    string              `json:"comparisonStatus,omitempty"`
 	ErrorMessage        string              `json:"errorMessage,omitempty"`
 	AttemptCount        int                 `json:"attemptCount"`
 	StartedAt           *time.Time          `json:"startedAt,omitempty"`
@@ -75,7 +77,7 @@ func viewResult(r replay.Result) resultView {
 	return resultView{
 		ID: ResultIDPrefix + r.ID, ReplayID: ReplayIDPrefix + r.JobID, CaptureID: IDPrefix + r.CaptureID, Status: r.Status,
 		TargetURL: r.TargetURL, StatusCode: r.StatusCode, ResponseHeaders: r.ResponseHeaders, ResponseBody: r.ResponseBody,
-		ResponseBodyOmitted: r.ResponseBodyOmitted, DurationMs: r.DurationMs, ErrorMessage: r.ErrorMessage,
+		ResponseBodyOmitted: r.ResponseBodyOmitted, DurationMs: r.DurationMs, ComparisonStatus: r.ComparisonStatus, ErrorMessage: r.ErrorMessage,
 		AttemptCount: r.AttemptCount, StartedAt: r.StartedAt, CompletedAt: r.CompletedAt,
 	}
 }
@@ -178,6 +180,50 @@ func (a *API) replayResults(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+type comparisonItem struct {
+	ResultID   string          `json:"resultId"`
+	CaptureID  string          `json:"captureId"`
+	Status     string          `json:"status"`
+	Comparison json.RawMessage `json:"comparison,omitempty"`
+}
+
+// comparisonView builds the machine-readable report for a job. "NOT_COMPARED" counts results whose replay was run
+// without compareResponse and never recomputed.
+func comparisonView(jobID string, results []replay.Result) map[string]any {
+	summary := map[string]int{"MATCH": 0, "MISMATCH": 0, "NOT_COMPARABLE": 0, "ERROR": 0, "NOT_COMPARED": 0}
+	items := make([]comparisonItem, len(results))
+	for i, res := range results {
+		status := res.ComparisonStatus
+		if status == "" {
+			status = "NOT_COMPARED"
+		}
+		summary[status]++
+		items[i] = comparisonItem{ResultID: ResultIDPrefix + res.ID, CaptureID: IDPrefix + res.CaptureID, Status: status, Comparison: res.Comparison}
+	}
+	return map[string]any{"replayId": ReplayIDPrefix + jobID, "summary": summary, "results": items}
+}
+
+func (a *API) getComparison(w http.ResponseWriter, r *http.Request) {
+	id := stripPrefix(r.PathValue("id"), ReplayIDPrefix)
+	results, err := a.replays.Results(r.Context(), id)
+	if err != nil {
+		a.replayError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, comparisonView(id, results))
+}
+
+// recompare recomputes the report from the stored responses with the current ignore paths; no traffic is sent.
+func (a *API) recompare(w http.ResponseWriter, r *http.Request) {
+	id := stripPrefix(r.PathValue("id"), ReplayIDPrefix)
+	results, err := a.replays.Recompare(r.Context(), id)
+	if err != nil {
+		a.replayError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, comparisonView(id, results))
+}
+
 func (a *API) replayError(w http.ResponseWriter, r *http.Request, err error) {
 	var (
 		oe *replay.OptionsError
@@ -198,6 +244,8 @@ func (a *API) replayError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, http.StatusConflict, "environment_disabled", "the environment is disabled for replay")
 	case errors.Is(err, replay.ErrCredentialMissing):
 		writeError(w, http.StatusUnprocessableEntity, "credential_unavailable", "the environment's credential reference is not available on this deployment")
+	case errors.Is(err, replay.ErrNotFinished):
+		writeError(w, http.StatusConflict, "conflict", "the replay job has not finished yet")
 	case errors.Is(err, replay.ErrAlreadyFinished):
 		writeError(w, http.StatusConflict, "conflict", "the replay job has already finished")
 	case errors.Is(err, replay.ErrQueueFull):

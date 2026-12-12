@@ -23,7 +23,7 @@ const jobColumns = `id, environment_id, status, concurrency, total_requests, com
 	options, error_message, started_at, completed_at, created_at`
 
 const resultColumns = `id, replay_job_id, capture_id, status, target_url, status_code, response_headers, response_body,
-	response_body_omitted, duration_ms, error_message, attempt_count, started_at, completed_at, created_at`
+	response_body_omitted, duration_ms, comparison_status, differences, error_message, attempt_count, started_at, completed_at, created_at`
 
 func (r *ReplayRepo) CreateJob(ctx context.Context, job replay.Job, results []replay.Result) error {
 	tx, err := r.pool.Begin(ctx)
@@ -170,13 +170,23 @@ func (r *ReplayRepo) SaveResult(ctx context.Context, res replay.Result) error {
 	}
 	_, err = r.pool.Exec(ctx, `
 		UPDATE replay_results SET status=$2, target_url=$3, status_code=$4, response_headers=$5, response_body=$6,
-		       response_body_omitted=$7, duration_ms=$8, error_message=$9, attempt_count=$10, started_at=$11, completed_at=$12
+		       response_body_omitted=$7, duration_ms=$8, error_message=$9, attempt_count=$10, started_at=$11, completed_at=$12,
+		       comparison_status=$13, differences=$14
 		WHERE id=$1`,
 		res.ID, string(res.Status), nullIfEmpty(res.TargetURL), nullIfZero(res.StatusCode), nullableBytes(headers),
 		nullableJSON(res.ResponseBody), nullIfEmpty(res.ResponseBodyOmitted), res.DurationMs, nullIfEmpty(res.ErrorMessage),
-		res.AttemptCount, res.StartedAt, res.CompletedAt)
+		res.AttemptCount, res.StartedAt, res.CompletedAt, nullIfEmpty(res.ComparisonStatus), nullableJSON(res.Comparison))
 	if err != nil {
 		return fmt.Errorf("save replay result: %w", err)
+	}
+	return nil
+}
+
+func (r *ReplayRepo) SaveComparison(ctx context.Context, resultID, status string, report json.RawMessage) error {
+	_, err := r.pool.Exec(ctx, `UPDATE replay_results SET comparison_status=$2, differences=$3 WHERE id=$1`,
+		resultID, nullIfEmpty(status), nullableJSON(report))
+	if err != nil {
+		return fmt.Errorf("save comparison: %w", err)
 	}
 	return nil
 }
@@ -261,12 +271,14 @@ func scanResult(row pgx.Row) (replay.Result, error) {
 		res                        replay.Result
 		status                     string
 		targetURL, omitted, errMsg *string
+		cmpStatus                  *string
+		differences                []byte
 		statusCode                 *int
 		headers, body              []byte
 		duration                   *int64
 	)
 	if err := row.Scan(&res.ID, &res.JobID, &res.CaptureID, &status, &targetURL, &statusCode, &headers, &body,
-		&omitted, &duration, &errMsg, &res.AttemptCount, &res.StartedAt, &res.CompletedAt, &res.CreatedAt); err != nil {
+		&omitted, &duration, &cmpStatus, &differences, &errMsg, &res.AttemptCount, &res.StartedAt, &res.CompletedAt, &res.CreatedAt); err != nil {
 		return replay.Result{}, err
 	}
 	res.Status = replay.ResultStatus(status)
@@ -284,6 +296,10 @@ func scanResult(row pgx.Row) (replay.Result, error) {
 	}
 	if len(body) > 0 {
 		res.ResponseBody = json.RawMessage(body)
+	}
+	res.ComparisonStatus = deref(cmpStatus)
+	if len(differences) > 0 {
+		res.Comparison = json.RawMessage(differences)
 	}
 	res.CreatedAt = res.CreatedAt.UTC()
 	res.StartedAt, res.CompletedAt = utcPtr(res.StartedAt), utcPtr(res.CompletedAt)

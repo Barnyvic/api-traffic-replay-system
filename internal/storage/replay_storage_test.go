@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -360,5 +361,29 @@ func TestCreateJobIsAtomic(t *testing.T) {
 	}
 	if _, err := repo.GetJob(ctx, job.ID); !errors.Is(err, replay.ErrJobNotFound) {
 		t.Fatalf("the job row must be rolled back with it: %v", err)
+	}
+}
+
+func TestComparisonIsStoredAndReplaced(t *testing.T) {
+	repo, captures, env := setupReplay(t)
+	ctx := context.Background()
+	job, res := createJob(t, repo, captures, env.ID, 0)
+
+	res.Status, res.StatusCode, res.AttemptCount = replay.ResultSucceeded, 200, 1
+	res.ComparisonStatus, res.Comparison = "MISMATCH", json.RawMessage(`{"status":"MISMATCH","differences":[{"path":"$.a","kind":"changed"}]}`)
+	if err := repo.SaveResult(ctx, res); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := repo.ListResults(ctx, job.ID)
+	if got[0].ComparisonStatus != "MISMATCH" || !strings.Contains(string(got[0].Comparison), `"$.a"`) {
+		t.Fatalf("%+v", got[0])
+	}
+
+	if err := repo.SaveComparison(ctx, res.ID, "MATCH", json.RawMessage(`{"status":"MATCH","differences":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = repo.ListResults(ctx, job.ID)
+	if got[0].ComparisonStatus != "MATCH" || strings.Contains(string(got[0].Comparison), "$.a") {
+		t.Fatalf("recomputed comparison was not stored: %+v", got[0])
 	}
 }
