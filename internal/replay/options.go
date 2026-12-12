@@ -40,6 +40,7 @@ type Options struct {
 	HeaderOverrides           map[string]string  `json:"headerOverrides,omitempty"`
 	BodyOverrides             map[string]any     `json:"bodyOverrides,omitempty"`
 	CompareResponse           bool               `json:"compareResponse"`
+	StopOnFailure             bool               `json:"stopOnFailure"`
 	ConfirmMutating           bool               `json:"confirmMutating"`
 	AllowRedactedPlaceholders bool               `json:"allowRedactedPlaceholders"`
 }

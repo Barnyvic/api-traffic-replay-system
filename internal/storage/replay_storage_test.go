@@ -165,7 +165,7 @@ func TestReplayJobLifecycle(t *testing.T) {
 	if err := repo.SaveResult(ctx, res); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.FinishJob(ctx, job.ID, replay.JobCompleted, 1, 0, "", finished); err != nil {
+	if err := repo.FinishJob(ctx, job.ID, replay.JobCompleted, replay.Progress{Completed: 1}, "", finished); err != nil {
 		t.Fatal(err)
 	}
 
@@ -207,7 +207,7 @@ func TestFinishJobNeverOverwritesATerminalState(t *testing.T) {
 	if ok, _ := repo.CancelQueued(ctx, job.ID, base); !ok {
 		t.Fatal("a queued job can be cancelled")
 	}
-	if err := repo.FinishJob(ctx, job.ID, replay.JobCompleted, 1, 0, "", base.Add(time.Second)); err != nil {
+	if err := repo.FinishJob(ctx, job.ID, replay.JobCompleted, replay.Progress{Completed: 1}, "", base.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := repo.GetJob(ctx, job.ID); got.Status != replay.JobCancelled {
@@ -253,7 +253,7 @@ func TestFailInterruptedClearsStuckJobs(t *testing.T) {
 	running, _ := createJob(t, repo, captures, env.ID, time.Second)
 	done, _ := createJob(t, repo, captures, env.ID, 2*time.Second)
 	repo.MarkJobRunning(ctx, running.ID, base)
-	repo.FinishJob(ctx, done.ID, replay.JobCompleted, 1, 0, "", base)
+	repo.FinishJob(ctx, done.ID, replay.JobCompleted, replay.Progress{Completed: 1}, "", base)
 
 	n, err := repo.FailInterrupted(ctx, base.Add(time.Hour))
 	if err != nil || n != 2 {
@@ -385,5 +385,123 @@ func TestComparisonIsStoredAndReplaced(t *testing.T) {
 	got, _ = repo.ListResults(ctx, job.ID)
 	if got[0].ComparisonStatus != "MATCH" || strings.Contains(string(got[0].Comparison), "$.a") {
 		t.Fatalf("recomputed comparison was not stored: %+v", got[0])
+	}
+}
+
+func TestCollectionJobProgressOrderAndSkipping(t *testing.T) {
+	repo, captures, env := setupReplay(t)
+	cols := NewCollectionRepo(repo.pool)
+	ctx := context.Background()
+
+	var caps []capture.Capture
+	for i := 0; i < 4; i++ {
+		c := sample(time.Duration(i) * time.Second)
+		save(t, captures, c)
+		caps = append(caps, c)
+	}
+	col, err := cols.Create(ctx, newCollection("flow"), []string{caps[0].ID, caps[1].ID, caps[2].ID, caps[3].ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	job := replay.Job{ID: capture.NewID(), EnvironmentID: env.ID, CollectionID: col.ID, Mode: replay.ModeConcurrent, Status: replay.JobQueued,
+		Concurrency: 3, Total: 4, Options: json.RawMessage(`{}`), CreatedAt: base}
+	// created out of position order on purpose: the listing must follow position, not insertion
+	var results []replay.Result
+	for _, pos := range []int{2, 0, 3, 1} {
+		results = append(results, replay.Result{ID: capture.NewID(), CaptureID: caps[pos].ID, Position: pos, Status: replay.ResultPending, CreatedAt: base})
+	}
+	if err := repo.CreateJob(ctx, job, results); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := repo.GetJob(ctx, job.ID)
+	if err != nil || got.CollectionID != col.ID || got.Mode != replay.ModeConcurrent || got.Concurrency != 3 {
+		t.Fatalf("job = %+v err=%v", got, err)
+	}
+	listed, _ := repo.ListResults(ctx, job.ID)
+	for i, r := range listed {
+		if r.Position != i || r.CaptureID != caps[i].ID {
+			t.Fatalf("result %d = position %d capture %s", i, r.Position, r.CaptureID)
+		}
+	}
+
+	if ok, _ := repo.MarkJobRunning(ctx, job.ID, base); !ok {
+		t.Fatal("job should start")
+	}
+	if err := repo.UpdateProgress(ctx, job.ID, replay.Progress{Completed: 2, Failed: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.GetJob(ctx, job.ID); got.Completed != 2 || got.Failed != 1 || got.Skipped != 0 {
+		t.Fatalf("progress = %+v", got)
+	}
+
+	// finish the first three results, then skip what is left
+	for _, r := range listed[:3] {
+		r.Status, r.AttemptCount = replay.ResultSucceeded, 1
+		if err := repo.SaveResult(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := repo.FailUnfinished(ctx, job.ID, replay.ResultSkipped, "cancelled", base.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := repo.ListResults(ctx, job.ID)
+	if after[0].Status != replay.ResultSucceeded || after[3].Status != replay.ResultSkipped || after[3].ErrorMessage != "cancelled" || after[3].CompletedAt == nil {
+		t.Fatalf("after skipping: %+v", after)
+	}
+	if after[3].Position != 3 {
+		t.Errorf("saving a result must not change its position: %d", after[3].Position)
+	}
+
+	if err := repo.FinishJob(ctx, job.ID, replay.JobPartiallyCompleted, replay.Progress{Completed: 3, Skipped: 1}, "", base.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	fin, _ := repo.GetJob(ctx, job.ID)
+	if fin.Status != replay.JobPartiallyCompleted || fin.Completed != 3 || fin.Skipped != 1 || fin.Failed != 0 {
+		t.Fatalf("finished = %+v", fin)
+	}
+	// progress writes after the end must not touch a finished job
+	_ = repo.UpdateProgress(ctx, job.ID, replay.Progress{Completed: 1})
+	if again, _ := repo.GetJob(ctx, job.ID); again.Completed != 3 {
+		t.Errorf("late progress overwrote the final counts: %+v", again)
+	}
+
+	page, _ := repo.ListJobs(ctx, replay.JobFilter{CollectionID: col.ID})
+	if len(page.Items) != 1 {
+		t.Errorf("filter by collection: %+v", page.Items)
+	}
+	if page, _ := repo.ListJobs(ctx, replay.JobFilter{CollectionID: capture.NewID()}); len(page.Items) != 0 {
+		t.Errorf("filter leaked: %+v", page.Items)
+	}
+
+	// the history survives deleting the collection
+	if err := cols.Delete(ctx, col.ID); err != nil {
+		t.Fatal(err)
+	}
+	if j, err := repo.GetJob(ctx, job.ID); err != nil || j.CollectionID != "" {
+		t.Errorf("after deleting the collection: %+v err=%v", j, err)
+	}
+}
+
+func TestCancellingAQueuedCollectionJobCountsEverythingAsSkipped(t *testing.T) {
+	repo, captures, env := setupReplay(t)
+	ctx := context.Background()
+	c1, c2 := sample(0), sample(time.Second)
+	save(t, captures, c1)
+	save(t, captures, c2)
+	job := replay.Job{ID: capture.NewID(), EnvironmentID: env.ID, Mode: replay.ModeSequential, Status: replay.JobQueued, Concurrency: 1, Total: 2, Options: json.RawMessage(`{}`), CreatedAt: base}
+	rs := []replay.Result{
+		{ID: capture.NewID(), CaptureID: c1.ID, Position: 0, Status: replay.ResultPending, CreatedAt: base},
+		{ID: capture.NewID(), CaptureID: c2.ID, Position: 1, Status: replay.ResultPending, CreatedAt: base},
+	}
+	if err := repo.CreateJob(ctx, job, rs); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := repo.CancelQueued(ctx, job.ID, base); !ok || err != nil {
+		t.Fatalf("cancel = %v %v", ok, err)
+	}
+	if got, _ := repo.GetJob(ctx, job.ID); got.Skipped != 2 || got.Status != replay.JobCancelled {
+		t.Fatalf("job = %+v", got)
 	}
 }

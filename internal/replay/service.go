@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Barnyvic/api-traffic-replay-system/internal/capture"
@@ -20,16 +21,31 @@ type EnvironmentReader interface {
 	Get(ctx context.Context, id string) (environment.Environment, error)
 }
 
+// CollectionReader lists a collection's captures in replay order.
+type CollectionReader interface {
+	CaptureIDs(ctx context.Context, id string) ([]string, error)
+}
+
+const (
+	DefaultMaxConcurrency     = 10
+	defaultConcurrentRequests = 4
+)
+
 type ServiceConfig struct {
-	Repo      Repository
-	Envs      EnvironmentReader
-	Captures  capture.Reader
-	Creds     environment.CredentialResolver
-	Engine    *Engine
-	Policy    *sanitization.Policy
-	Logger    *slog.Logger
-	Workers   int
-	QueueSize int
+	Repo     Repository
+	Envs     EnvironmentReader
+	Captures capture.Reader
+	// Collections is optional; without it only single captures can be replayed.
+	Collections CollectionReader
+	// MaxConcurrency caps the concurrency a single collection job may ask for (default 10). Jobs themselves are
+	// bounded by Workers, so at most Workers*MaxConcurrency requests are ever in flight.
+	MaxConcurrency int
+	Creds          environment.CredentialResolver
+	Engine         *Engine
+	Policy         *sanitization.Policy
+	Logger         *slog.Logger
+	Workers        int
+	QueueSize      int
 
 	// IgnorePaths are JSON paths left out of every comparison (timestamps, generated IDs).
 	IgnorePaths []comparator.Path
@@ -38,15 +54,26 @@ type ServiceConfig struct {
 	Now   func() time.Time
 }
 
+// CreateInput replays either one capture (CaptureID) or a whole collection (CollectionID), never both.
 type CreateInput struct {
 	CaptureID     string
+	CollectionID  string
 	EnvironmentID string
 	Options       Options
+
+	// Mode and Concurrency apply to collections only. Mode defaults to SEQUENTIAL; Concurrency to 4 for CONCURRENT.
+	Mode        JobMode
+	Concurrency int
 }
 
+type item struct{ resultID, captureID string }
+
 type task struct {
-	jobID, resultID, captureID, envID string
-	opts                              Options
+	jobID, envID string
+	opts         Options
+	mode         JobMode
+	concurrency  int
+	items        []item
 }
 
 type Service struct {
@@ -73,6 +100,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		return nil, fmt.Errorf("replay workers must be at least 1, got %d", cfg.Workers)
 	case cfg.QueueSize < 1:
 		return nil, fmt.Errorf("replay queue size must be at least 1, got %d", cfg.QueueSize)
+	}
+	if cfg.MaxConcurrency < 1 {
+		cfg.MaxConcurrency = DefaultMaxConcurrency
 	}
 	if cfg.Creds == nil {
 		cfg.Creds = environment.EnvCredentials{}
@@ -104,19 +134,23 @@ func (s *Service) RecoverInterrupted(ctx context.Context) (int, error) {
 }
 
 func (s *Service) Create(ctx context.Context, in CreateInput) (Job, error) {
+	if (in.CaptureID == "") == (in.CollectionID == "") {
+		return Job{}, &OptionsError{Problems: []string{"give either a capture or a collection to replay"}}
+	}
 	if err := in.Options.Validate(s.cfg.Policy); err != nil {
 		return Job{}, err
 	}
+	if in.CollectionID != "" {
+		return s.createCollectionJob(ctx, in)
+	}
+
 	c, err := s.cfg.Captures.Get(ctx, in.CaptureID)
 	if err != nil {
 		return Job{}, err
 	}
-	env, err := s.cfg.Envs.Get(ctx, in.EnvironmentID)
+	env, err := s.enabledEnvironment(ctx, in.EnvironmentID)
 	if err != nil {
 		return Job{}, err
-	}
-	if !env.Enabled {
-		return Job{}, ErrEnvironmentDisabled
 	}
 	method := c.Method
 	if in.Options.MethodOverride != "" {
@@ -125,26 +159,123 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Job, error) {
 	if err := CheckMethodPolicy(method, env, in.Options); err != nil {
 		return Job{}, err
 	}
-	if _, err := s.cfg.Creds.Resolve(env.CredentialRef); err != nil {
-		return Job{}, fmt.Errorf("%w: %s", ErrCredentialMissing, err)
+	if err := s.checkCredentials(env); err != nil {
+		return Job{}, err
 	}
 
-	stored, err := s.sanitisedOptions(in.Options)
+	now := s.cfg.Now().UTC()
+	job := Job{ID: s.cfg.NewID(), EnvironmentID: env.ID, Status: JobQueued, Mode: ModeSingle, Concurrency: 1, Total: 1, CreatedAt: now}
+	results := []Result{{ID: s.cfg.NewID(), JobID: job.ID, CaptureID: c.ID, Status: ResultPending, CreatedAt: now}}
+	return s.persistAndEnqueue(ctx, job, results, in.Options)
+}
+
+func (s *Service) createCollectionJob(ctx context.Context, in CreateInput) (Job, error) {
+	if s.cfg.Collections == nil {
+		return Job{}, ErrCollectionsDisabled
+	}
+	mode, concurrency, err := s.collectionSettings(in)
 	if err != nil {
 		return Job{}, err
 	}
-	now := s.cfg.Now().UTC()
-	job := Job{
-		ID: s.cfg.NewID(), EnvironmentID: env.ID, Status: JobQueued, Concurrency: 1, Total: 1,
-		Options: stored, CreatedAt: now,
+	var problems []string
+	if in.Options.MethodOverride != "" {
+		problems = append(problems, "methodOverride cannot be used when replaying a collection")
 	}
-	result := Result{ID: s.cfg.NewID(), JobID: job.ID, CaptureID: c.ID, Status: ResultPending, CreatedAt: now}
-	if err := s.cfg.Repo.CreateJob(ctx, job, []Result{result}); err != nil {
+	if in.Options.PathOverride != "" {
+		problems = append(problems, "pathOverride cannot be used when replaying a collection")
+	}
+	if len(problems) > 0 {
+		return Job{}, &OptionsError{Problems: problems}
+	}
+
+	ids, err := s.cfg.Collections.CaptureIDs(ctx, in.CollectionID)
+	if err != nil {
+		return Job{}, err
+	}
+	if len(ids) == 0 {
+		return Job{}, ErrEmptyCollection
+	}
+	env, err := s.enabledEnvironment(ctx, in.EnvironmentID)
+	if err != nil {
+		return Job{}, err
+	}
+	if err := s.checkCredentials(env); err != nil {
 		return Job{}, err
 	}
 
-	if err := s.enqueue(task{jobID: job.ID, resultID: result.ID, captureID: c.ID, envID: env.ID, opts: in.Options}); err != nil {
-		s.failJob(job.ID, result, err.Error())
+	now := s.cfg.Now().UTC()
+	job := Job{
+		ID: s.cfg.NewID(), EnvironmentID: env.ID, CollectionID: in.CollectionID, Status: JobQueued, Mode: mode,
+		Concurrency: concurrency, Total: len(ids), CreatedAt: now,
+	}
+	results := make([]Result, len(ids))
+	for i, id := range ids {
+		results[i] = Result{ID: s.cfg.NewID(), JobID: job.ID, CaptureID: id, Position: i, Status: ResultPending, CreatedAt: now}
+	}
+	return s.persistAndEnqueue(ctx, job, results, in.Options)
+}
+
+func (s *Service) collectionSettings(in CreateInput) (JobMode, int, error) {
+	mode := in.Mode
+	if mode == "" {
+		mode = ModeSequential
+	}
+	switch mode {
+	case ModeSequential:
+		if in.Concurrency > 1 {
+			return "", 0, &OptionsError{Problems: []string{"SEQUENTIAL replays run one request at a time; use mode CONCURRENT to set a concurrency"}}
+		}
+		return mode, 1, nil
+	case ModeConcurrent:
+		n := in.Concurrency
+		if n == 0 {
+			n = defaultConcurrentRequests
+			if n > s.cfg.MaxConcurrency {
+				n = s.cfg.MaxConcurrency
+			}
+		}
+		if n < 1 || n > s.cfg.MaxConcurrency {
+			return "", 0, &OptionsError{Problems: []string{fmt.Sprintf("concurrency must be between 1 and %d", s.cfg.MaxConcurrency)}}
+		}
+		return mode, n, nil
+	}
+	return "", 0, &OptionsError{Problems: []string{"mode must be SEQUENTIAL or CONCURRENT"}}
+}
+
+func (s *Service) enabledEnvironment(ctx context.Context, id string) (environment.Environment, error) {
+	env, err := s.cfg.Envs.Get(ctx, id)
+	if err != nil {
+		return environment.Environment{}, err
+	}
+	if !env.Enabled {
+		return environment.Environment{}, ErrEnvironmentDisabled
+	}
+	return env, nil
+}
+
+func (s *Service) checkCredentials(env environment.Environment) error {
+	if _, err := s.cfg.Creds.Resolve(env.CredentialRef); err != nil {
+		return fmt.Errorf("%w: %s", ErrCredentialMissing, err)
+	}
+	return nil
+}
+
+func (s *Service) persistAndEnqueue(ctx context.Context, job Job, results []Result, opts Options) (Job, error) {
+	stored, err := s.sanitisedOptions(opts)
+	if err != nil {
+		return Job{}, err
+	}
+	job.Options = stored
+	if err := s.cfg.Repo.CreateJob(ctx, job, results); err != nil {
+		return Job{}, err
+	}
+	items := make([]item, len(results))
+	for i, r := range results {
+		items[i] = item{resultID: r.ID, captureID: r.CaptureID}
+	}
+	t := task{jobID: job.ID, envID: job.EnvironmentID, opts: opts, mode: job.Mode, concurrency: job.Concurrency, items: items}
+	if err := s.enqueue(t); err != nil {
+		s.failJob(job.ID, job.Total, err.Error())
 		return Job{}, err
 	}
 	return job, nil
@@ -176,15 +307,14 @@ func (s *Service) enqueue(t task) error {
 	}
 }
 
-func (s *Service) failJob(jobID string, res Result, reason string) {
+func (s *Service) failJob(jobID string, total int, reason string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	now := s.cfg.Now().UTC()
-	res.Status, res.ErrorMessage, res.CompletedAt = ResultFailed, reason, &now
-	if err := s.cfg.Repo.SaveResult(ctx, res); err != nil {
-		s.cfg.Logger.Error("could not save failed replay result", "jobId", jobID, "error", err)
+	if err := s.cfg.Repo.FailUnfinished(ctx, jobID, ResultFailed, reason, now); err != nil {
+		s.cfg.Logger.Error("could not save failed replay results", "jobId", jobID, "error", err)
 	}
-	if err := s.cfg.Repo.FinishJob(ctx, jobID, JobFailed, 0, 1, reason, now); err != nil {
+	if err := s.cfg.Repo.FinishJob(ctx, jobID, JobFailed, Progress{Failed: total}, reason, now); err != nil {
 		s.cfg.Logger.Error("could not fail replay job", "jobId", jobID, "error", err)
 	}
 }
@@ -229,7 +359,11 @@ func (s *Service) Cancel(ctx context.Context, id string) (Job, error) {
 	s.mu.Unlock()
 
 	if !local {
-		if err := s.cfg.Repo.FinishJob(ctx, id, JobCancelled, job.Completed, job.Failed, "", s.cfg.Now().UTC()); err != nil {
+		now := s.cfg.Now().UTC()
+		if err := s.cfg.Repo.FailUnfinished(ctx, id, ResultSkipped, "cancelled", now); err != nil {
+			return Job{}, err
+		}
+		if err := s.cfg.Repo.FinishJob(ctx, id, JobCancelled, Progress{Completed: job.Completed, Failed: job.Failed, Skipped: job.Total - job.Completed - job.Failed}, "", now); err != nil {
 			return Job{}, err
 		}
 		return s.cfg.Repo.GetJob(ctx, id)
@@ -280,11 +414,42 @@ func (s *Service) isShutdown() bool {
 	return s.shutdown
 }
 
+// tally is the live count of a job's outcomes. Writes to the database happen under its lock so a slower, older
+// snapshot can never overwrite a newer one.
+type tally struct {
+	mu   sync.Mutex
+	p    Progress
+	repo Repository
+	id   string
+}
+
+func (t *tally) add(status ResultStatus) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch status {
+	case ResultSucceeded:
+		t.p.Completed++
+	case ResultSkipped:
+		t.p.Skipped++
+	default:
+		t.p.Failed++
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = t.repo.UpdateProgress(ctx, t.id, t.p) // progress is best effort; the final write is authoritative
+}
+
+func (t *tally) snapshot() Progress {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.p
+}
+
 func (s *Service) runTask(t task) {
 	defer func() {
 		if r := recover(); r != nil {
 			s.cfg.Logger.Error("replay worker recovered from panic", "jobId", t.jobID, "panic", fmt.Sprint(r))
-			s.failJob(t.jobID, Result{ID: t.resultID, JobID: t.jobID, CaptureID: t.captureID, AttemptCount: 1}, "internal error while replaying")
+			s.failJob(t.jobID, len(t.items), "internal error while replaying")
 		}
 	}()
 
@@ -292,7 +457,7 @@ func (s *Service) runTask(t task) {
 	defer cancelBg()
 
 	if s.isShutdown() {
-		s.failJob(t.jobID, Result{ID: t.resultID, JobID: t.jobID, CaptureID: t.captureID}, "interrupted by shutdown")
+		s.failJob(t.jobID, len(t.items), "interrupted by shutdown")
 		return
 	}
 
@@ -318,51 +483,126 @@ func (s *Service) runTask(t task) {
 		s.mu.Unlock()
 	}()
 
-	res := Result{ID: t.resultID, JobID: t.jobID, CaptureID: t.captureID, AttemptCount: 1, StartedAt: &started}
-	s.execute(ctx, t, &res)
+	tl := &tally{repo: s.cfg.Repo, id: t.jobID}
+	var stopped atomic.Bool
+	var ran int
+
+	// canStart is checked right before each request starts; once it is false the rest of the job is skipped.
+	canStart := func() bool { return ctx.Err() == nil && !stopped.Load() && !s.isShutdown() }
+	run := func(it item) {
+		res := s.runItem(ctx, t, it)
+		tl.add(res.Status)
+		if t.opts.StopOnFailure && res.Status != ResultSucceeded {
+			stopped.Store(true)
+		}
+	}
+
+	if t.mode == ModeConcurrent && t.concurrency > 1 {
+		sem := make(chan struct{}, t.concurrency)
+		var wg sync.WaitGroup
+		for _, it := range t.items {
+			if !canStart() {
+				break
+			}
+			sem <- struct{}{}
+			if !canStart() { // the wait for a free slot may have outlasted a cancellation or a failure
+				<-sem
+				break
+			}
+			ran++
+			wg.Add(1)
+			go func(it item) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				run(it)
+			}(it)
+		}
+		wg.Wait()
+	} else {
+		for _, it := range t.items {
+			if !canStart() {
+				break
+			}
+			ran++
+			run(it)
+		}
+	}
 
 	s.mu.Lock()
 	wasCancelled := s.cancelled[t.jobID]
 	s.mu.Unlock()
+	shutdown := s.isShutdown()
 
-	status, completed, failed, msg := finalStatus(res, wasCancelled, s.isShutdown())
 	completedAt := s.cfg.Now().UTC()
-	if res.CompletedAt == nil {
-		res.CompletedAt = &completedAt
+	if unstarted := len(t.items) - ran; unstarted > 0 {
+		reason := "skipped because an earlier request failed (stopOnFailure)"
+		switch {
+		case shutdown:
+			reason = "interrupted by shutdown"
+		case wasCancelled:
+			reason = "cancelled before it started"
+		}
+		if err := s.cfg.Repo.FailUnfinished(bg, t.jobID, ResultSkipped, reason, completedAt); err != nil {
+			s.cfg.Logger.Error("could not skip unstarted replay results", "jobId", t.jobID, "error", err)
+		}
+		for i := 0; i < unstarted; i++ {
+			tl.p.Skipped++
+		}
 	}
-	if err := s.cfg.Repo.SaveResult(bg, res); err != nil {
-		s.cfg.Logger.Error("could not save replay result", "jobId", t.jobID, "error", err)
-	}
-	if err := s.cfg.Repo.FinishJob(bg, t.jobID, status, completed, failed, msg, completedAt); err != nil {
+
+	p := tl.snapshot()
+	status, msg := finalStatus(len(t.items), p, wasCancelled, shutdown)
+	if err := s.cfg.Repo.FinishJob(bg, t.jobID, status, p, msg, completedAt); err != nil {
 		s.cfg.Logger.Error("could not finish replay job", "jobId", t.jobID, "error", err)
 	}
 }
 
-func finalStatus(res Result, cancelled, shutdown bool) (JobStatus, int, int, string) {
-	completed, failed := 0, 0
-	if res.Status == ResultSucceeded {
-		completed = 1
-	} else {
-		failed = 1
-	}
+// runItem replays one capture and stores its result. It never panics: a crash becomes a failed result.
+func (s *Service) runItem(ctx context.Context, t task, it item) (res Result) {
+	started := s.cfg.Now().UTC()
+	res = Result{ID: it.resultID, JobID: t.jobID, CaptureID: it.captureID, AttemptCount: 1, StartedAt: &started}
+	bg, cancelBg := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelBg()
+	defer func() {
+		if r := recover(); r != nil {
+			s.cfg.Logger.Error("replay worker recovered from panic", "jobId", t.jobID, "panic", fmt.Sprint(r))
+			res.Status, res.ErrorMessage = ResultFailed, "internal error while replaying"
+		}
+		completedAt := s.cfg.Now().UTC()
+		if res.CompletedAt == nil {
+			res.CompletedAt = &completedAt
+		}
+		if err := s.cfg.Repo.SaveResult(bg, res); err != nil {
+			s.cfg.Logger.Error("could not save replay result", "jobId", t.jobID, "error", err)
+		}
+	}()
+	s.execute(ctx, t, it, &res)
+	return res
+}
+
+// finalStatus decides how a finished job is labelled: COMPLETED when every request succeeded, FAILED when none did,
+// PARTIALLY_COMPLETED in between.
+func finalStatus(total int, p Progress, cancelled, shutdown bool) (JobStatus, string) {
 	switch {
 	case cancelled:
-		return JobCancelled, completed, failed, ""
-	case shutdown && res.Status != ResultSucceeded:
-		return JobFailed, completed, failed, "interrupted by shutdown"
-	case res.Status == ResultSucceeded:
-		return JobCompleted, completed, failed, ""
+		return JobCancelled, ""
+	case shutdown && p.Completed < total:
+		return JobFailed, "interrupted by shutdown"
+	case p.Completed == total:
+		return JobCompleted, ""
+	case p.Completed == 0:
+		return JobFailed, ""
 	default:
-		return JobFailed, completed, failed, ""
+		return JobPartiallyCompleted, ""
 	}
 }
 
-func (s *Service) execute(ctx context.Context, t task, res *Result) {
+func (s *Service) execute(ctx context.Context, t task, it item, res *Result) {
 	fail := func(status ResultStatus, msg string) {
 		res.Status, res.ErrorMessage = status, msg
 	}
 
-	c, err := s.cfg.Captures.Get(ctx, t.captureID)
+	c, err := s.cfg.Captures.Get(ctx, it.captureID)
 	if err != nil {
 		fail(ResultFailed, "the capture is no longer available")
 		return
@@ -382,6 +622,13 @@ func (s *Service) execute(ctx context.Context, t task, res *Result) {
 		return
 	}
 
+	if t.mode != ModeSingle {
+		// single captures are checked when the job is created; collection members are checked as they come up
+		if err := CheckMethodPolicy(c.Method, env, t.opts); err != nil {
+			fail(ResultSkipped, err.Error())
+			return
+		}
+	}
 	prepared, err := Prepare(c, env, t.opts, auth, t.jobID, s.cfg.Policy)
 	if err != nil {
 		var skip *SkipError

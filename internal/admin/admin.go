@@ -24,6 +24,7 @@ type Config struct {
 	Captures     capture.Reader
 	Environments EnvironmentService
 	Replays      ReplayService
+	Collections  CollectionService
 	Token        string
 	Logger       *slog.Logger
 }
@@ -32,6 +33,7 @@ type API struct {
 	captures     capture.Reader
 	environments EnvironmentService
 	replays      ReplayService
+	collections  CollectionService
 	tokenSum     [32]byte
 	logger       *slog.Logger
 }
@@ -47,7 +49,7 @@ func New(cfg Config) (http.Handler, error) {
 		cfg.Logger = slog.Default()
 	}
 
-	a := &API{captures: cfg.Captures, environments: cfg.Environments, replays: cfg.Replays, tokenSum: sha256.Sum256([]byte(cfg.Token)), logger: cfg.Logger}
+	a := &API{captures: cfg.Captures, environments: cfg.Environments, replays: cfg.Replays, collections: cfg.Collections, tokenSum: sha256.Sum256([]byte(cfg.Token)), logger: cfg.Logger}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /admin/v1/captures", a.listCaptures)
@@ -62,6 +64,15 @@ func New(cfg Config) (http.Handler, error) {
 		mux.HandleFunc("GET /admin/v1/environments/{id}", a.getEnvironment)
 		mux.HandleFunc("PATCH /admin/v1/environments/{id}", a.updateEnvironment)
 		mux.HandleFunc("DELETE /admin/v1/environments/{id}", a.deleteEnvironment)
+	}
+	if a.collections != nil {
+		mux.HandleFunc("POST /admin/v1/collections", a.createCollection)
+		mux.HandleFunc("GET /admin/v1/collections", a.listCollections)
+		mux.HandleFunc("GET /admin/v1/collections/{id}", a.getCollection)
+		mux.HandleFunc("DELETE /admin/v1/collections/{id}", a.deleteCollection)
+		mux.HandleFunc("GET /admin/v1/collections/{id}/captures", a.listCollectionCaptures)
+		mux.HandleFunc("POST /admin/v1/collections/{id}/captures", a.addCollectionCaptures)
+		mux.HandleFunc("DELETE /admin/v1/collections/{id}/captures/{captureId}", a.removeCollectionCapture)
 	}
 	if a.replays != nil {
 		mux.HandleFunc("POST /admin/v1/replays", a.createReplay)
